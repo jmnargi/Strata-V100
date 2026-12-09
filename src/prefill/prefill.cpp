@@ -150,9 +150,9 @@ constexpr int64_t
     QSA_Q = QSA_NH * QSA_HD,
     QSA_QF = 2 * QSA_Q,
     QSA_KV = QSA_NKV * QSA_HD,
+    QSA_IDX_NH = strata::core::kCompiledGeometry.idx_q_heads,
     QSA_IDX_K = strata::core::kCompiledGeometry.idx_key_dim,
-    QSA_IDX_Q = strata::core::kCompiledGeometry.idx_q_heads
-              * QSA_IDX_K;
+    QSA_IDX_Q = QSA_IDX_NH * QSA_IDX_K;
 // plan v0.3 P6: staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) strata::kernels::cpu::expert_layout().max_blob; }
 // The host->device expert staging ring uses eight slots by default. The Volta WMMA path uses two groups of
@@ -3806,8 +3806,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     rms_rows(m.q, (const float*) wqn->data, T * QSA_NH, QSA_HD, QSA_HD, EPS, m.cs);
                     rope(m.q, T, QSA_NH, QSA_HD, QSA_Q, p0, strata::kernels::rope_scaling(), m.cs);
                     if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * QSA_NH, m.cs);
-                    rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
-                    rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), m.cs);
+                    rms_rows(m.q_idx, (const float*) wiqn->data, T * QSA_IDX_NH, QSA_IDX_K, QSA_IDX_K, EPS, m.cs);
+                    rope(m.q_idx, T, QSA_IDX_NH, QSA_IDX_K, QSA_IDX_Q, p0, strata::kernels::rope_scaling(), m.cs);
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
                     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
