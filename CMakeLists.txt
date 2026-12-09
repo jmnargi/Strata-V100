@@ -773,6 +773,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    add_executable(prefill_qsa_geometry_test tests/prefill/prefill_qsa_geometry_test.cpp)
+    target_include_directories(prefill_qsa_geometry_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(prefill_qsa_geometry_test PRIVATE strata_prefill CUDA::cudart)
+    add_test(NAME prefill_qsa_geometry_test COMMAND prefill_qsa_geometry_test)
+    set_tests_properties(prefill_qsa_geometry_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
     # the GDN prompt recurrence: the fast four-accumulator chain split (STRATA_GDN_REC_FAST=1) against the baseline
     # pipelined kernel on the same bounded inputs (exit 77 without a CUDA device)
     add_executable(prefill_gdn_parity tests/cuda/prefill_gdn_parity.cpp)
