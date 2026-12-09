@@ -30,6 +30,11 @@ constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCo
               D = N * HC, LR = strata::core::kCompiledGeometry.hc_lr;
 constexpr int S = strata::core::kCompiledGeometry.ssm_state_size, HK = strata::core::kCompiledGeometry.ssm_k_heads,
               HV = strata::core::kCompiledGeometry.ssm_v_heads, C = strata::core::kCompiledGeometry.ssm_conv_channels;
+constexpr int QSA_NH = strata::core::kCompiledGeometry.n_head,
+              QSA_HD = strata::core::kCompiledGeometry.head_dim,
+              QSA_Q = QSA_NH * QSA_HD,
+              QSA_QF = 2 * QSA_Q;
+
 constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;   // routed experts a token keeps (10 or 8)
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -2171,16 +2176,22 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
 }
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    q[i] = qf[t * 24 * 512 + h * 512 + d];
+    if (i >= T * QSA_Q) return;
+    const int64_t t = i / QSA_Q,
+                  h = (i / QSA_HD) % QSA_NH,
+                  d = i % QSA_HD;
+    q[i] = qf[t * QSA_QF + h * 2 * QSA_HD + d];
 }
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                                  int64_t T, int64_t ld16) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    o16[t * ld16 + h * 256 + d] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
+    if (i >= T * QSA_Q) return;
+    const int64_t t = i / QSA_Q,
+                  h = (i / QSA_HD) % QSA_NH,
+                  d = i % QSA_HD;
+    o16[t * ld16 + h * QSA_HD + d] =
+        hf(a[i] * (1.0f / (1.0f + expf(
+            -qf[t * QSA_QF + h * 2 * QSA_HD + QSA_HD + d]))));
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
@@ -2983,12 +2994,12 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     check("rope");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
-    split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
+    split_q_kernel<<<blocks_for(T * QSA_Q), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
     check("split_q");
 }
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
-    gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T,
-                                                                                ld16 > 0 ? ld16 : 24 * 256);
+    gate_attn_kernel<<<blocks_for(T * QSA_Q), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T,
+                                                                                ld16 > 0 ? ld16 : QSA_Q);
     check("gate_attn");
 }
 
