@@ -6,8 +6,9 @@ active plus one shared, expert width 512, four hyper-connection streams with ran
 ("engram") table read as the per-layer embedding. The engine has the shape
 (`include/strata/core/geometries/q4_lite.hpp`); the published Unsloth GGUF needs one conversion first.
 
-This page is the recipe that ran on one Tesla V100-PCIE-16GB at PCIe 3.0 x4, and what it measured. It is a
-speed and correctness smoke check, not a quality benchmark.
+This page is the recipe for Qwen4-35B-A3B on a Tesla V100-PCIE-16GB. The original rows below came
+from a PCIe 3.0 x4 slot; the current 9 December 2026 sweep to 64K used the x16 slot on the same
+card and is reported first. It is a speed and correctness smoke check, not a quality benchmark.
 
 ## Build
 
@@ -62,6 +63,31 @@ The profile reads prompts through the batched prompt path (`--short-read 0`). Th
 tokenizer are the pack's (`qwen4` pre-tokenizer, 248,320-token vocabulary).
 
 ## Measured
+
+### Current profile: one V100 at PCIe 3.0 x16 (9 December 2026)
+
+Ryzen 5 3600, 96 GiB RAM (DIMMs report DDR4-3200; no DDR4-2133 host was available), driver 560.76,
+CUDA 12.6, engine `b60532ba` (commit `902aa7ab5`). UD-Q4_K_S, int8 KV, 3,000 expert slots,
+`--prefill 8192`, `--short-read 0`, `STRATA_SELECT_SIMT=1`. Three cold uncached requests per size,
+64 greedy output tokens, cooldown to 70 C; medians below. Full method, temperatures, draft counts
+and raw rows: [2026-12-09 x16 report](../benchmarks/2026-12-09-qwen4-v100-x16-64k.md).
+
+| Prompt | Prefill (tokens/s) | Median prompt ms | Decode (tokens/s) | Median decode ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 2K | 1,569 | 1,305 | 95.1 | 673 |
+| 4K | 2,336 | 1,754 | 84.8 | 755 |
+| 8K | 2,944 | 2,782 | 86.3 | 741 |
+| 16K | 3,037 | 5,395 | 87.4 | 732 |
+| 32K | 3,031 | 10,813 | 101.5 | 630 |
+| 64K | 2,885 | 22,714 | 87.9 | 728 |
+
+The earlier local `qwen4-win.json` service profile used `--short-read 98304` and `--prefill 2048`;
+it sent prompts through the decode windows and measured roughly 90-150 tokens/s. That profile was
+removed; the portable example for the replacement is
+[`qwen4-v100-x16.example.json`](../qwen4-v100-x16.example.json). Decode above is a 64-token greedy
+reply with lookup drafts, not a chat-conversation decode test with an MTP drafter.
+
+### Earlier x4 measurements
 
 One Tesla V100-PCIE-16GB at PCIe 3.0 x4, Unsloth UD-Q4_K_S, 32K context, int8 KV, the engram table
 locked in RAM, `--short-read 0`, thinking off, temperature 0. Single runs, not medians. Rows marked

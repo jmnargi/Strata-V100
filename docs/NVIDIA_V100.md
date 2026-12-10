@@ -1988,15 +1988,14 @@ raise (the fused MoE path it serves is gated to sm_80+ here), and upstream's QFU
 self-commit correction (the fork's `commit()` has different gating; changing it here would be a
 separate behavioural change).
 
-### V100 A/B measurement
+### Before/after A/B on the removed slow profile (diagnostic)
 
-One Tesla V100-PCIE-16GB at PCIe 3.0 x4, Qwen4-35B-A3B UD-Q4_K_S, int8 KV, the shipped
-`qwen4-win.json` service settings (`--prefill 2048`, `--short-read 98304`, 3,000 expert slots,
+One Tesla V100-PCIE-16GB, Qwen4-35B-A3B UD-Q4_K_S, int8 KV, the **removed** slow local
+`qwen4-win.json` settings (`--prefill 2048`, `--short-read 98304`, 3,000 expert slots,
 prompt/conversation caches off), `bench/run_v100_prefill.py`, one cold request per size, 32 greedy
-tokens, cooldown to 70 C before each request. This is **not** the batched final profile above, so
-the absolute prompt rates are much lower. Both arms used identical prompts and settings; the
-baseline was the pre-port `strata.exe` (`sha256 1d21b08f…`) and the ported arm `b60532ba…`, built
-with CUDA 12.6 for `compute_70/sm_70`.
+tokens, cooldown to 70 C before each request. This is not the batched profile used for current
+speeds; both arms used identical prompts and settings. The baseline was the pre-port `strata.exe`
+(`sha256 1d21b08f…`) and the ported arm `b60532ba…`, built with CUDA 12.6 for `compute_70/sm_70`.
 
 | Prompt tokens | Baseline prompt ms | Ported prompt ms | Speed-up | Baseline decode tok/s | Ported decode tok/s |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -2017,3 +2016,7 @@ The faster router rounds its eight weights differently, so greedy output is not 
 identical: the 2K request's first token changed (16 -> 15), while 8K and 32K kept their first token
 but diverged later. All requests completed with `finish=length` and no errors. Raw rows are in
 `bench/results/q4opt-ab-{baseline,candidate}/result-*.json`.
+
+For current absolute speeds on this card at PCIe 3.0 x16 with the batched profile, see the
+[9 December 64K sweep](../benchmarks/2026-12-09-qwen4-v100-x16-64k.md): 1,569 / 2,944 / 3,031 /
+2,885 prompt tokens/s at 2K / 8K / 32K / 64K, with 85-102 tokens/s decode on short greedy replies.
