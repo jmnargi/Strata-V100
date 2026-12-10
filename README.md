@@ -379,6 +379,21 @@ Recent V100 pull requests include measured kernel-level changes and explicitly r
 
 The V100 work spans the prompt path, decode path, memory use, storage reads, and multi-GPU execution. The changes below are in the fork's merged history; each link includes its own test method, hardware details, and limitations. Kernel timing improvements do not necessarily produce the same percentage gain in full-model throughput.
 
+### Qwen4 upstream 0.2.29 ports on V100 (9 December 2026)
+
+A selective port of upstream [`a389331b9`](https://github.com/Niko1221/Strata/commit/a389331b9)
+brings the fused 256 x 8 router, one-warp resident expert plan, 2048-wide BF16 reads and
+no-drafter one-token windows to the q4_lite Volta build; Blackwell / HIP / SYCL / Metal work was
+reviewed but not ported. `STRATA_Q4_OPT=0` restores the old host-side paths and
+`STRATA_Q4_NO_DRAFT_T1=0` restores four-token empty-draft windows. The fast router rounds weights
+differently, so greedy output is not guaranteed to be byte-identical.
+
+One V100, UD-Q4_K_S, int8 KV, the shipped `qwen4-win.json` settings, one cold request per size:
+2K prompt 42.0 -> 23.2 s, 8K 81.8 -> 62.0 s, 32K 285.5 -> 223.5 s. Decode was mixed (43.4 -> 40.4,
+50.8 -> 54.4, 52.9 -> 50.0 tokens/s); the 2K/8K gains disappear with the window change disabled.
+These are single runs, not a guarantee. Method and raw rows:
+[V100 guide](docs/NVIDIA_V100.md#selected-upstream-029-qwen4-ports-2026-12-09).
+
 ### Prompt processing
 
 - **BF16-to-FP16 tensor-core GEMMs on Volta:** Volta does not have native BF16 GEMM support. The fork converts BF16 weights exactly to FP16 and uses V100 tensor cores for prompt GEMMs instead of the scalar fallback. The associated FP16 prompt activation images use the right bit representation.
