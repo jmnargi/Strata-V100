@@ -58,6 +58,7 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -18714,7 +18715,11 @@ int main(int argc, char** argv) {
                 T = 1;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
             }
+#ifdef STRATA_Q4_OPT   // upstream a389331b9: no drafter on the q4_lite shape means one-token windows
+            if (first_window || (strata::core::q4_no_draft_t1() && !use_mtp)) T = 1;
+#else
             if (first_window) T = 1;
+#endif
             bool from_sfx = false;
             int sfx_match = 0;
             if (o.suffix_draft > 0 && !first_window) {
