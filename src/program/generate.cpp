@@ -17350,8 +17350,16 @@ int main(int argc, char** argv) {
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
-                const bool drafted = !use_mtp || eos || produced_n >= max_new ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                bool drafted = true;
+                if (use_mtp) {
+                    if (!eos && produced_n < max_new) {
+                        drafted = mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                    } else {
+                        drafted = strata::program::draft_kv::finish_serial_window(
+                            req_ckpt && (o.prompt_cache > 0 || disk_enabled), merged, a + 1,
+                            [&](int kept) { return mtp.prefill(ver.final_R_all(), outv.data(), kept, p, err); });
+                    }
+                }
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
