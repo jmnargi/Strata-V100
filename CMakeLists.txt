@@ -311,6 +311,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(prefill_plan_test PRIVATE include)
   add_test(NAME prefill_plan_test COMMAND prefill_plan_test)
 
+  add_executable(terminal_draft_kv_test tests/program/terminal_draft_kv_test.cpp)
+  target_include_directories(terminal_draft_kv_test PRIVATE include)
+  add_test(NAME terminal_draft_kv_test COMMAND terminal_draft_kv_test)
+
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
   target_include_directories(share_rules_test PRIVATE include)
