@@ -1935,6 +1935,8 @@ std::string conversation_disk_identity_key(const Options& o, const strata::core:
         put_path("native_dense" + std::to_string(i), o.native_dense_gguf[i]);
     put_path("mtp", o.mtp);
     putn("mtp_on", o.mtp.empty() ? 0 : 1);
+    // Older MTP snapshots can contain stale eligible K/V after a terminal window.
+    if (!o.mtp.empty()) putn("mtp_terminal_kv", 1);
     putn("mtp_window", (long long) o.mtp_window);
     put("kv", o.kv);
     const char* kv_rot = std::getenv("STRATA_KV_ROT");   // the opt-in Hadamard rotation over int8 K/V
@@ -10226,6 +10228,8 @@ int main(int argc, char** argv) {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+                // SAVE/RESTORE has its own identity, separate from the conversation disk store.
+                if (!o.mtp.empty()) c.switches.emplace_back("mtp_terminal_kv", 1);
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
