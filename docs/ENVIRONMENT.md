@@ -141,6 +141,9 @@ absent variable as enabled. `engine default` means a value the code computes.
 | `STRATA_PREFILL_FP16TC` | on | tensor-core prompt GEMMs in FP16; `0` keeps the MMQ reference |
 | `STRATA_PREFILL_GROUP_GATHER` | on | one gather and one record per expert group; `0` = per expert |
 | `STRATA_PREFILL_HELP` | off | lend the idle stage's GPU the prompt rows (layer split) |
+| `STRATA_PREFILL_HELP_P2P` | off | with `STRATA_PREFILL_HELP=1`, send the helper's activations/rows with direct peer copies (NVLink) instead of mapped host memory; requires a passing data-copy probe |
+| `STRATA_PREFILL_HELP_FIRST` | off | with `STRATA_PREFILL_HELP=1`, also help the first stage's first chunk of a multi-chunk split prompt |
+| `STRATA_PREFILL_HELP_LAST` | off | with `STRATA_PREFILL_HELP=1`, also help the last stage's last chunk of a multi-chunk split prompt |
 | `STRATA_PREFILL_HELPER_SOURCE` | off | the prompt can take a blob a helper's VRAM cache already holds |
 | `STRATA_PREFILL_HELP_FRAC` | engine default | share of the prompt the helper stage takes, for every chunk size |
 | `STRATA_PREFILL_HELP_MIN` | engine default (the stream-all floor) | the helper's own floor in tokens |
@@ -162,6 +165,7 @@ absent variable as enabled. `engine default` means a value the code computes.
 | `STRATA_GROUP_COPY` | off unless set | group the staging copies into batches (A/B arm) |
 | `STRATA_HANDOFF_PIPE` | off (unset, `0` and `1` = one copy) | `2`..`16` row pieces a split hands a chunk on in |
 | `STRATA_HANDOFF_PIPE_WORKER` | on | a worker per row piece; `0` = a thread per chunk |
+| `STRATA_SPLIT_P2P` | off | layer-split hand-offs copy residual rows directly GPU-to-GPU over NVLink/P2P instead of pinned host memory; falls back per pair on a failed copy probe |
 | `STRATA_EMB_REUSE_ACCOUNT` | off | let the planner count the bytes `bo` shares with `emb` |
 | `STRATA_RING_BYTES` | on | price the ring by bytes; `0` keeps 0.1.39's slot list |
 | `STRATA_STAGER_BATCH` | 1 (8 for a file set) | blobs a stager thread claims in one request |
