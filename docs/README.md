@@ -37,6 +37,7 @@ effect.
 | Choose a model or a quantization | [MODELS.md](MODELS.md), [QUANTS.md](QUANTS.md) |
 | Run on a Tesla V100 or Titan V | [NVIDIA_V100.md](NVIDIA_V100.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
 | Run Inkling 2 Mini on V100 | [INKLING2_V100.md](INKLING2_V100.md) |
+| Run Mistral 5 Nano (NemoChonk) on V100 | [NEMOCHONK_V100.md](NEMOCHONK_V100.md) |
 | Run Hy4-Flash Maya-S on V100 | [NVIDIA_V100.md](NVIDIA_V100.md#hy4-flash-maya-s) |
 | Run on two or more NVIDIA cards | [MULTI_GPU.md](MULTI_GPU.md), [SECOND_GPU.md](SECOND_GPU.md) |
 | Serve several requests at once | [BATCHING.md](BATCHING.md) |
