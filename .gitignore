@@ -67,3 +67,10 @@ CLAUDE.md
 
 /.ccache/
 /.rocm-win/
+
+# Instances retired on a given date are parked as <name>.json.removed-YYYYMMDD
+# rather than deleted, so they never reappear as permanent untracked noise.
+*.removed-*
+
+# local build trees for the V100 test work
+build-q4lite-v100/

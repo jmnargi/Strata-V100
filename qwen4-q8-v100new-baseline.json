@@ -1,0 +1,104 @@
+{
+  "_comment": [
+    "Isolated test config: NEW Strata-V100 engine (merge fe25910, origin/main 111 commits)",
+    "vs the running 8082 instance which uses Strata-Qwen4-test/build-q4lite/strata.",
+    "",
+    "Baseline strategy: engine args are IDENTICAL to /home/x/Strata-Qwen4-test/qwen4-q8-isolated.json",
+    "so the only variables are (1) the engine binary and (2) the three new V100 env switches.",
+    "Same model pack, same Q8 weights, same 256K context, same GPU 0+1 split.",
+    "",
+    "If this passes, a second config adds the new version's own tuning",
+    "(--ple-io ram, --short-read 0, --prefill 8192, --spec 4) to measure the gain.",
+    "",
+    "Run with:",
+    "  /home/x/Strata-V100/.venv/bin/python /home/x/Strata-V100/serve/server.py \\",
+    "    --engine strata --config <this file> --port 8085 --offline",
+    "",
+    "FIXED 2026-12-21: dropped '--ram-keep-gib 0'. The new engine (strata 0.1.45.15)",
+    "parses args strictly and rejects it: 'unknown argument: --ram-keep-gib'. Verified",
+    "by feeding each flag individually. --vram-reserve-mib and --resident-budget-gib",
+    "still exist (18 / 15 source refs); --ram-keep-gib has 0 refs in the new tree.",
+    "",
+    "allow_no_api_key: true — the new server.py (0.1.45.15) added a preflight check",
+    "that refuses a non-loopback bind without an API key. The running 8082 instance",
+    "binds 0.0.0.0 with no key and is reachable from 192.168.0.140 / .104, so this",
+    "keeps the exposed surface identical. Verified in serve/server.py:8584."
+  ],
+  "exe": "/home/x/Strata-V100/build-q4lite-v100/strata",
+  "cwd": "/home/x/Strata-V100",
+  "model_name": "qwen4-35b-a3b-uncensored-q8-v100new",
+  "tokenizer": "/home/x/Strata-data/packs/qwen4-35b-a3b-uncensored-q8/tokenizer",
+  "args": [
+    "--pack",
+    "/home/x/Strata-data/packs/qwen4-35b-a3b-uncensored-q8",
+    "--native",
+    "/home/x/Strata-data/models/Qwen4-35B-A3B-Uncensored/qwen4-uncensored-q8-trunk40.gguf",
+    "--native-dense-gguf",
+    "/home/x/Strata-data/models/Qwen4-35B-A3B-Uncensored/qwen4-uncensored-q8-trunk40.gguf",
+    "--ple-gguf",
+    "/home/x/Strata-data/models/Qwen4-35B-A3B-Uncensored/Qwen4-35B-A3B-Uncensored-Q8_0.gguf",
+    "--expert-profile",
+    "/home/x/Strata-data/packs/qwen4-35b-a3b-uncensored-q8/expert-profile.bin",
+    "--expert-cache",
+    "auto",
+    "--prefill",
+    "4096",
+    "--max-context",
+    "262144",
+    "--kv",
+    "int8",
+    "--spec",
+    "2",
+    "--vram-reserve-mib",
+    "10240",
+    "--kv-resident",
+    "0",
+    "--resident-budget-gib",
+    "24",
+    "--conversation-cache-mib",
+    "0"
+  ],
+  "lib_dirs": [
+    "/home/x/.local/cuda-12.6/lib",
+    "/home/x/.local/cuda-12.6/lib64"
+  ],
+  "gpu": [
+    0,
+    1
+  ],
+  "layer_split": "auto",
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "STRATA_NO_ARENA_THP": "1",
+    "STRATA_HC_V100": "1",
+    "STRATA_QFUSE": "1",
+    "STRATA_SELECT_SIMT": "1"
+  },
+  "host": "0.0.0.0",
+  "allowed_hosts": [
+    "192.168.0.140",
+    "192.168.0.104",
+    "x-Default-string",
+    "x-Default-string.local",
+    "localhost"
+  ],
+  "cors_origins": [
+    "*"
+  ],
+  "trusted_origins": [
+    "http://192.168.0.140:8080",
+    "http://192.168.0.104:8080"
+  ],
+  "parallel": 1,
+  "reasoning_effort": "low",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "allow_no_api_key": true
+}
