@@ -4,6 +4,7 @@
 
 #include "nc_engine.hpp"
 #include "nc_tekken.hpp"
+#include "nc_sampling.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -57,6 +58,7 @@ struct NcHttpServerConfig {
     float default_min_p = 0.005f;
     int default_top_k = 0;
     uint64_t default_seed = 42;
+    bool has_default_seed = false;
     int default_max_tokens = 2048;
 };
 
@@ -82,6 +84,73 @@ struct JVal {
     double as_num(double def = 0.0) const { return type == Num ? n : def; }
     int as_int(int def = 0) const { return type == Num ? (int)std::llround(n) : def; }
     bool as_bool(bool def = false) const { return type == Bool ? b : def; }
+
+    static void append_escaped(std::ostringstream& os, const std::string& s) {
+        os << '"';
+        for (unsigned char c : s) {
+            switch (c) {
+                case '"':  os << "\\\""; break;
+                case '\\': os << "\\\\"; break;
+                case '\b': os << "\\b"; break;
+                case '\f': os << "\\f"; break;
+                case '\n': os << "\\n"; break;
+                case '\r': os << "\\r"; break;
+                case '\t': os << "\\t"; break;
+                default:
+                    if (c < 0x20) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+                        os << buf;
+                    } else {
+                        os << (char)c;
+                    }
+            }
+        }
+        os << '"';
+    }
+
+    void dump_to(std::ostringstream& os) const {
+        switch (type) {
+            case Null: os << "null"; break;
+            case Bool: os << (b ? "true" : "false"); break;
+            case Num: {
+                double iv = 0.0;
+                if (std::isfinite(n) && std::modf(n, &iv) == 0.0 && std::fabs(n) < 9e15) {
+                    os << (long long)iv;
+                } else {
+                    os << n;
+                }
+                break;
+            }
+            case Str: append_escaped(os, s); break;
+            case Arr:
+                os << '[';
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (i > 0) os << ',';
+                    arr[i].dump_to(os);
+                }
+                os << ']';
+                break;
+            case Obj:
+                os << '{';
+                bool first = true;
+                for (const auto& kv : obj) {
+                    if (!first) os << ',';
+                    first = false;
+                    append_escaped(os, kv.first);
+                    os << ':';
+                    kv.second.dump_to(os);
+                }
+                os << '}';
+                break;
+        }
+    }
+
+    std::string dump() const {
+        std::ostringstream os;
+        dump_to(os);
+        return os.str();
+    }
 };
 
 struct JParser {
@@ -239,22 +308,69 @@ struct JParser {
 static inline std::string json_escape(const std::string& in) {
     std::string out;
     out.reserve(in.size() + 16);
-    for (unsigned char c : in) {
+    const size_t n = in.size();
+    for (size_t i = 0; i < n;) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
         switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b";  break;
-            case '\f': out += "\\f";  break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
+            case '"':  out += "\\\""; ++i; break;
+            case '\\': out += "\\\\"; ++i; break;
+            case '\b': out += "\\b";  ++i; break;
+            case '\f': out += "\\f";  ++i; break;
+            case '\n': out += "\\n";  ++i; break;
+            case '\r': out += "\\r";  ++i; break;
+            case '\t': out += "\\t";  ++i; break;
             default:
                 if (c < 0x20) {
                     char buf[8];
                     std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
                     out += buf;
-                } else {
+                    ++i;
+                } else if (c < 0x80) {
                     out.push_back((char)c);
+                    ++i;
+                } else if (c >= 0xC2 && c <= 0xDF && i + 1 < n) {
+                    const unsigned char c1 = static_cast<unsigned char>(in[i + 1]);
+                    if ((c1 & 0xC0u) == 0x80u) {
+                        out.push_back((char)c);
+                        out.push_back((char)c1);
+                        i += 2;
+                    } else {
+                        out += "\xEF\xBF\xBD";
+                        ++i;
+                    }
+                } else if (c >= 0xE0 && c <= 0xEF && i + 2 < n) {
+                    const unsigned char c1 = static_cast<unsigned char>(in[i + 1]);
+                    const unsigned char c2 = static_cast<unsigned char>(in[i + 2]);
+                    const bool ok = ((c1 & 0xC0u) == 0x80u) && ((c2 & 0xC0u) == 0x80u) &&
+                                    !(c == 0xE0 && c1 < 0xA0) && !(c == 0xED && c1 >= 0xA0);
+                    if (ok) {
+                        out.push_back((char)c);
+                        out.push_back((char)c1);
+                        out.push_back((char)c2);
+                        i += 3;
+                    } else {
+                        out += "\xEF\xBF\xBD";
+                        ++i;
+                    }
+                } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < n) {
+                    const unsigned char c1 = static_cast<unsigned char>(in[i + 1]);
+                    const unsigned char c2 = static_cast<unsigned char>(in[i + 2]);
+                    const unsigned char c3 = static_cast<unsigned char>(in[i + 3]);
+                    const bool ok = ((c1 & 0xC0u) == 0x80u) && ((c2 & 0xC0u) == 0x80u) && ((c3 & 0xC0u) == 0x80u) &&
+                                    !(c == 0xF0 && c1 < 0x90) && !(c == 0xF4 && c1 > 0x8F);
+                    if (ok) {
+                        out.push_back((char)c);
+                        out.push_back((char)c1);
+                        out.push_back((char)c2);
+                        out.push_back((char)c3);
+                        i += 4;
+                    } else {
+                        out += "\xEF\xBF\xBD";
+                        ++i;
+                    }
+                } else {
+                    out += "\xEF\xBF\xBD";
+                    ++i;
                 }
                 break;
         }
@@ -291,8 +407,10 @@ static inline bool send_all(nc_sock_t fd, const char* data, size_t len) {
     while (off < len) {
 #ifdef _WIN32
         int n = ::send(fd, data + off, (int)std::min<size_t>(len - off, 1u << 20), 0);
-#else
+#elif defined(MSG_NOSIGNAL)
         ssize_t n = ::send(fd, data + off, len - off, MSG_NOSIGNAL);
+#else
+        ssize_t n = ::send(fd, data + off, len - off, 0);
 #endif
         if (n <= 0) return false;
         off += (size_t)n;
@@ -304,14 +422,66 @@ static inline bool send_str(nc_sock_t fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-static inline void send_json_response(nc_sock_t fd, int status_code, const char* status_text, const std::string& body) {
+static inline bool is_loopback_host(const std::string& host) {
+    if (host == "localhost" || host == "::1") return true;
+    if (host.empty() || host == "0.0.0.0") return false;
+    in_addr ia{};
+    if (::inet_pton(AF_INET, host.c_str(), &ia) == 1) {
+        return (ntohl(ia.s_addr) >> 24) == 127u;
+    }
+    return false;
+}
+
+static inline bool is_loopback_origin(const std::string& origin) {
+    if (origin.empty() || origin.size() > 256) return false;
+    for (unsigned char c : origin) {
+        if (c < 0x20 || c == 0x7F) return false; // reject CR/LF/control chars
+    }
+    static const char* const kPrefixes[] = {
+        "http://localhost", "https://localhost",
+        "http://127.0.0.1", "https://127.0.0.1",
+        "http://[::1]",     "https://[::1]",
+    };
+    for (const char* pref : kPrefixes) {
+        const size_t n = std::strlen(pref);
+        if (origin.size() >= n && origin.compare(0, n, pref) == 0) {
+            if (origin.size() == n) return true;
+            const char next = origin[n];
+            if (next == ':') {
+                // Verify port digits only
+                size_t i = n + 1;
+                if (i >= origin.size()) return false;
+                while (i < origin.size() && origin[i] >= '0' && origin[i] <= '9') ++i;
+                return i == origin.size();
+            }
+        }
+    }
+    return false;
+}
+
+static inline std::string build_cors_headers(bool bind_loopback, const std::string& req_origin) {
+    if (bind_loopback) {
+        return "Access-Control-Allow-Origin: *\r\n"
+               "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+               "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
+    }
+    if (is_loopback_origin(req_origin)) {
+        return "Access-Control-Allow-Origin: " + req_origin + "\r\n"
+               "Vary: Origin\r\n"
+               "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+               "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
+    }
+    // Non-loopback bind: never emit wildcard Access-Control-Allow-Origin: *
+    return "Vary: Origin\r\n";
+}
+
+static inline void send_json_response(nc_sock_t fd, int status_code, const char* status_text,
+                                      const std::string& body, const std::string& cors_hdrs = "") {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status_code << " " << status_text << "\r\n"
         << "Content-Type: application/json; charset=utf-8\r\n"
         << "Content-Length: " << body.size() << "\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        << cors_hdrs
         << "Connection: close\r\n\r\n"
         << body;
     send_str(fd, oss.str());
@@ -343,7 +513,7 @@ static inline bool decode_chunked_body(const std::string& raw, std::string& out)
         size_t sz = (size_t)std::strtoull(hex.c_str(), nullptr, 16);
         p = crlf + 2;
         if (sz == 0) return true;
-        if (p + sz + 2 > raw.size()) return false;
+        if (sz > raw.size() - p || raw.size() - p - sz < 2) return false;
         out.append(raw, p, sz);
         p += sz + 2;
     }
@@ -415,7 +585,11 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
     size_t content_len = 0;
     auto cl_it = req.headers.find("content-length");
     if (cl_it != req.headers.end()) {
-        content_len = (size_t)std::strtoull(cl_it->second.c_str(), nullptr, 10);
+        const char* cs = cl_it->second.c_str();
+        while (*cs == ' ' || *cs == '\t') ++cs;
+        if (*cs == '-') return false;
+        content_len = (size_t)std::strtoull(cs, nullptr, 10);
+        if (content_len > 64 * 1024 * 1024) return false;
     }
     while (rest.size() < content_len) {
 #ifdef _WIN32
@@ -432,18 +606,28 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
     return true;
 }
 
-static inline std::string extract_message_text(const JVal& content_val) {
+static inline std::string extract_message_text(const JVal& content_val, std::vector<std::string>* out_image_urls = nullptr) {
     if (content_val.type == JVal::Str) return content_val.s;
     if (content_val.type == JVal::Arr) {
         std::string out;
         for (const auto& part : content_val.arr) {
             if (part.type != JVal::Obj) continue;
             const auto* t = part.get("type");
-            if (!t || t->as_str() == "text" || t->as_str() == "input_text") {
+            const std::string tp = t ? t->as_str() : "";
+            if (tp.empty() || tp == "text" || tp == "input_text") {
                 const auto* txt = part.get("text");
                 if (txt && txt->type == JVal::Str) {
                     if (!out.empty()) out.push_back('\n');
                     out += txt->s;
+                }
+            } else if ((tp == "image_url" || tp == "input_image") && out_image_urls) {
+                const auto* iu = part.get("image_url");
+                if (iu && iu->type == JVal::Obj) {
+                    if (const auto* u = iu->get("url"); u && u->type == JVal::Str && !u->s.empty()) {
+                        out_image_urls->push_back(u->s);
+                    }
+                } else if (iu && iu->type == JVal::Str && !iu->s.empty()) {
+                    out_image_urls->push_back(iu->s);
                 }
             }
         }
@@ -453,6 +637,17 @@ static inline std::string extract_message_text(const JVal& content_val) {
 }
 
 } // namespace http_detail
+
+inline bool nc_http_should_reuse_prefix(bool has_images) {
+    // Pictures are not represented in prompt_ids, so reusing a cached text prefix would skip them (#11017).
+    return !has_images;
+}
+
+inline bool nc_http_should_split_prefix(bool has_images, int split_pos, int cache_n, int prompt_len) {
+    // Requests with images must enter the image encoding branch rather than the text-only prefix-checkpoint branch,
+    // even when reasoning_effort=none appends [THINK][/THINK] after [/INST] (#11017).
+    return !has_images && split_pos > cache_n && split_pos < prompt_len;
+}
 
 inline int run_openai_http_server(NcEngine& eng,
                                   const TekkenTokenizer& tok,
@@ -509,6 +704,7 @@ inline int run_openai_http_server(NcEngine& eng,
         if (model_id.empty()) model_id = "nemochonk-nano-95b";
     }
 
+    const bool bind_loopback = is_loopback_host(scfg.host);
     std::fprintf(stderr,
         "[nc-http] OpenAI-compatible HTTP+SSE server listening on http://%s:%d/v1\n"
         "[nc-http] model=%s gpus=%d peer=%d mtp=%d (depth=%d) max_ctx=%d vram_experts=%d/%d\n"
@@ -516,6 +712,12 @@ inline int run_openai_http_server(NcEngine& eng,
         scfg.host.c_str(), scfg.port, model_id.c_str(), pl.num_gpus, opts.peer_device,
         (int)pl.mtp_loaded, opts.mtp_depth, opts.max_ctx, pl.total_vram_experts, pl.total_moe_experts,
         scfg.host.c_str(), scfg.port);
+    if (!bind_loopback) {
+        std::fprintf(stderr,
+            "[nc-http] WARNING: binding to non-loopback host '%s' without authentication! "
+            "Wildcard CORS disabled (loopback Origin only); protect this port with a firewall or reverse proxy.\n",
+            scfg.host.c_str());
+    }
     std::fflush(stderr);
 
     uint64_t req_counter = 0;
@@ -531,6 +733,15 @@ inline int run_openai_http_server(NcEngine& eng,
         if (cli == NC_INVALID_SOCK) continue;
         int nodelay = 1;
         ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+#ifdef _WIN32
+        DWORD rcv_to = 30000;
+        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
+        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
+#else
+        timeval rcv_to{30, 0};
+        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
+        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &rcv_to, sizeof(rcv_to));
+#endif
 
         HttpRequest req;
         if (!read_http_request(cli, req)) {
@@ -538,12 +749,14 @@ inline int run_openai_http_server(NcEngine& eng,
             continue;
         }
 
+        std::string req_origin;
+        if (auto oit = req.headers.find("origin"); oit != req.headers.end()) req_origin = oit->second;
+        const std::string cors_hdrs = build_cors_headers(bind_loopback, req_origin);
+
         if (req.method == "OPTIONS") {
             std::string resp =
-                "HTTP/1.1 204 No Content\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                "HTTP/1.1 204 No Content\r\n" +
+                cors_hdrs +
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
             send_str(cli, resp);
             nc_close_sock(cli);
@@ -562,7 +775,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"vram_experts\":" << pl.total_vram_experts
                 << ",\"total_experts\":" << pl.total_moe_experts
                 << ",\"requests_served\":" << req_counter << "}";
-            send_json_response(cli, 200, "OK", oss.str());
+            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
@@ -572,7 +785,7 @@ inline int run_openai_http_server(NcEngine& eng,
             oss << "{\"default_generation_settings\":{\"n_ctx\":" << opts.max_ctx
                 << "},\"total_slots\":1,\"arch\":\"nemochonk\",\"model_path\":\""
                 << json_escape(model_id) << "\"}";
-            send_json_response(cli, 200, "OK", oss.str());
+            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
@@ -581,13 +794,13 @@ inline int run_openai_http_server(NcEngine& eng,
             std::ostringstream oss;
             oss << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(model_id)
                 << "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"strata-nemochonk\"}]}";
-            send_json_response(cli, 200, "OK", oss.str());
+            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
 
         if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
-            send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}");
+            send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}", cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
@@ -595,27 +808,61 @@ inline int run_openai_http_server(NcEngine& eng,
         JVal jreq;
         JParser parser{req.body, 0};
         if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
-            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}");
+            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
 
         const JVal* jmsgs = jreq.get("messages");
         if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
-            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}");
+            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
+        if (const JVal* jrf = jreq.get("response_format"); jrf && jrf->type != JVal::Null) {
+            const bool is_text = (jrf->type == JVal::Obj && jrf->get("type") && jrf->get("type")->as_str() == "text");
+            if (!is_text) {
+                send_json_response(cli, 400, "Bad Request",
+                    "{\"error\":{\"message\":\"response_format is not supported by standalone --port; use serve.server for structured outputs\",\"type\":\"invalid_request_error\"}}",
+                    cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+        }
 
         std::vector<TekkenTokenizer::ChatMessage> msgs;
+        std::vector<std::string> image_urls;
         msgs.reserve(jmsgs->arr.size());
         for (const auto& jm : jmsgs->arr) {
             if (jm.type != JVal::Obj) continue;
             TekkenTokenizer::ChatMessage m;
             if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c);
+            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &image_urls);
             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
+            if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
+                for (const auto& jtc : tcs->arr) {
+                    if (jtc.type != JVal::Obj) continue;
+                    const JVal* jfn = jtc.get("function");
+                    const JVal* src = (jfn && jfn->type == JVal::Obj) ? jfn : &jtc;
+                    TekkenTokenizer::ToolCall tc;
+                    if (const auto* nm = src->get("name")) tc.name = nm->as_str();
+                    if (const auto* ar = src->get("arguments")) {
+                        tc.arguments = (ar->type == JVal::Str) ? ar->s : ar->dump();
+                    }
+                    if (tc.arguments.empty()) tc.arguments = "{}";
+                    if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
+                }
+            }
             msgs.push_back(std::move(m));
+        }
+
+        std::string tools_json;
+        const JVal* jtc_choice = jreq.get("tool_choice");
+        const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
+        if (!tools_disabled) {
+            if (const auto* jtools = jreq.get("tools"); jtools && jtools->type == JVal::Arr && !jtools->arr.empty()) {
+                tools_json = jtools->dump();
+            }
         }
 
         bool stream = jreq.get("stream") ? jreq.get("stream")->as_bool(false) : false;
@@ -628,7 +875,10 @@ inline int run_openai_http_server(NcEngine& eng,
         float top_p = jreq.get("top_p") ? (float)jreq.get("top_p")->as_num(scfg.default_top_p) : scfg.default_top_p;
         float min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
         int top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
-        uint64_t seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
+        const auto* jseed = jreq.get("seed");
+        const uint64_t seed = (jseed && jseed->type == JVal::Num)
+            ? (uint64_t)std::llround(jseed->as_num(0.0))
+            : (scfg.has_default_seed ? scfg.default_seed : nc_random_seed());
 
         std::string reasoning_effort = scfg.default_reasoning_effort;
         if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
@@ -649,10 +899,9 @@ inline int run_openai_http_server(NcEngine& eng,
             }
         }
 
-        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort);
+        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
         if ((int)prompt_ids.size() >= opts.max_ctx) {
-            send_json_response(cli, 400, "Bad Request",
-                               "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}");
+            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
@@ -664,23 +913,81 @@ inline int run_openai_http_server(NcEngine& eng,
             std::chrono::system_clock::now().time_since_epoch()).count();
         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
 
-        eng.reset_state();
-        eng.reset_stats();
-        std::vector<float> logits;
-        int next_id = 0;
         std::string err;
-        auto t_pp0 = std::chrono::steady_clock::now();
-        if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), temp > 0.0f,
-                                temp > 0.0f ? &logits : nullptr, &next_id, err)) {
-            send_json_response(cli, 500, "Internal Server Error",
-                               "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+        const bool has_images = !image_urls.empty() && eng.has_mmproj();
+        // Pictures are not in prompt_ids, so a reused text prefix would skip them (the image path needs cache_n == 0): start a picture request fresh (#11017).
+        const int cache_n = nc_http_should_reuse_prefix(has_images)
+                                ? eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err)
+                                : (eng.reset_state(), 0);
+        if (cache_n < 0) {
+            send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
             nc_close_sock(cli);
             continue;
         }
+        const int delta_n = (int)prompt_ids.size() - cache_n;
+        eng.reset_stats();
+        std::mt19937_64 rng(seed);
+        std::vector<float> logits;
+        int next_id = 0;
+        auto t_pp0 = std::chrono::steady_clock::now();
+
+        // Save a prefix checkpoint at the deepest turn boundary ([/INST] or EOS) before the tail so
+        // follow-up turns and branched retries reuse the KV+GDP prefix even when Mistral v15 appends
+        // [THINK][/THINK] (reasoning_effort=none) or omits historical [THINK]...[/THINK] blocks.
+        // Requests with pictures must skip this text-only branch so images are not silently dropped (#11017).
+        const int split_pos = nc_prefix_split_pos(
+            prompt_ids.data(), (int)prompt_ids.size(), cache_n,
+            TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+        if (nc_http_should_split_prefix(has_images, split_pos, cache_n, (int)prompt_ids.size())) {
+            if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
+                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+            eng.save_prefix_checkpoint();
+            if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
+                                        temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+        } else {
+            if (!image_urls.empty() && eng.has_mmproj() && cache_n == 0) {
+                int inst_split = 1;
+                for (int i = (int)prompt_ids.size() - 1; i >= 0; --i) {
+                    if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
+                }
+                bool img_ok = eng.forward_tokens(prompt_ids.data(), inst_split, false, nullptr, nullptr, err);
+                for (const auto& u : image_urls) {
+                    if (!img_ok) break;
+                    std::vector<uint16_t> img_bf16;
+                    int img_toks = 0;
+                    img_ok = eng.encode_image_url(u, img_bf16, img_toks, err) &&
+                             eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err);
+                    if (img_ok) {
+                        const int img_end_id = 13; // [IMG_END]
+                        img_ok = eng.forward_tokens(&img_end_id, 1, false, nullptr, nullptr, err);
+                    }
+                }
+                if (img_ok) {
+                    img_ok = eng.forward_and_sample(prompt_ids.data() + inst_split, (int)prompt_ids.size() - inst_split,
+                                                    temp, top_p, min_p, top_k, rng(), &next_id, err);
+                }
+                if (!img_ok) {
+                    send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                    nc_close_sock(cli);
+                    continue;
+                }
+            } else if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
+                                               temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+        }
         auto t_pp1 = std::chrono::steady_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
-        std::mt19937_64 rng(seed);
-        if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
+        if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
 
         bool client_alive = true;
         if (stream) {
@@ -688,8 +995,8 @@ inline int run_openai_http_server(NcEngine& eng,
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream; charset=utf-8\r\n"
                 "Cache-Control: no-cache\r\n"
-                "X-Accel-Buffering: no\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
+                "X-Accel-Buffering: no\r\n" +
+                cors_hdrs +
                 "Connection: close\r\n\r\n";
             client_alive = send_str(cli, sse_hdr);
             if (client_alive) {
@@ -704,10 +1011,49 @@ inline int run_openai_http_server(NcEngine& eng,
         eng.reset_stats();
         auto t_tg0 = std::chrono::steady_clock::now();
         bool in_think = false;
+        bool in_tool_call = false;
+        bool in_tool_args = false;
+        std::string cur_call_name;
+        std::string cur_call_args;
+        struct OutToolCall {
+            std::string id;
+            std::string name;
+            std::string arguments;
+        };
+        std::vector<OutToolCall> tool_calls_acc;
         std::string utf8_pending;
+        std::string stop_pending;
         std::string reasoning_acc, content_acc;
         int gen_cnt = 0;
         const char* finish_reason = "length";
+        bool hit_stop_seq = false;
+
+        auto flush_current_tool_call = [&]() -> bool {
+            if (!in_tool_call) return true;
+            in_tool_call = false;
+            in_tool_args = false;
+            if (cur_call_name.empty()) {
+                cur_call_args.clear();
+                return true;
+            }
+            OutToolCall tc;
+            const size_t idx = tool_calls_acc.size();
+            tc.id = "call_nc_" + std::to_string(req_counter) + "_" + std::to_string(idx);
+            tc.name = std::move(cur_call_name);
+            tc.arguments = cur_call_args.empty() ? "{}" : std::move(cur_call_args);
+            cur_call_name.clear();
+            cur_call_args.clear();
+            tool_calls_acc.push_back(tc);
+            if (!stream) return true;
+            std::ostringstream ev;
+            ev << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+               << created_ts << ",\"model\":\"" << json_escape(model_id)
+               << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" << idx
+               << ",\"id\":\"" << tc.id << "\",\"type\":\"function\",\"function\":{\"name\":\""
+               << json_escape(tc.name) << "\",\"arguments\":\"" << json_escape(tc.arguments)
+               << "\"}}]},\"finish_reason\":null}]}\n\n";
+            return send_str(cli, ev.str());
+        };
 
         auto emit_piece = [&](const std::string& piece, bool is_reasoning) -> bool {
             if (piece.empty()) return true;
@@ -723,16 +1069,62 @@ inline int run_openai_http_server(NcEngine& eng,
             return send_str(cli, ev.str());
         };
 
-        auto check_stop = [&]() -> bool {
-            if (stop_seqs.empty() || in_think) return false;
+        // Process visible content through stop_pending holdback so stop sequences NEVER leak to SSE.
+        // Returns true if generation should continue, false if a stop sequence matched or socket closed.
+        auto feed_visible_piece = [&](const std::string& piece) -> bool {
+            if (piece.empty()) return true;
+            if (stop_seqs.empty()) {
+                if (!emit_piece(piece, false)) { client_alive = false; return false; }
+                return true;
+            }
+            stop_pending += piece;
+            size_t earliest = std::string::npos;
             for (const auto& s : stop_seqs) {
-                if (content_acc.size() >= s.size() &&
-                    content_acc.compare(content_acc.size() - s.size(), s.size(), s) == 0) {
-                    content_acc.resize(content_acc.size() - s.size());
-                    return true;
+                if (s.empty()) continue;
+                size_t p = stop_pending.find(s);
+                if (p != std::string::npos && (earliest == std::string::npos || p < earliest)) {
+                    earliest = p;
                 }
             }
-            return false;
+            if (earliest != std::string::npos) {
+                if (earliest > 0) {
+                    if (!emit_piece(stop_pending.substr(0, earliest), false)) client_alive = false;
+                }
+                stop_pending.clear();
+                finish_reason = "stop";
+                hit_stop_seq = true;
+                return false;
+            }
+            size_t hold = 0;
+            for (const auto& s : stop_seqs) {
+                if (s.size() <= 1) continue;
+                const size_t max_k = std::min(stop_pending.size(), s.size() - 1);
+                for (size_t k = max_k; k > hold; --k) {
+                    if (stop_pending.compare(stop_pending.size() - k, k, s, 0, k) == 0) {
+                        hold = k;
+                        break;
+                    }
+                }
+            }
+            size_t emit_len = stop_pending.size() - hold;
+            // Never split a multi-byte UTF-8 sequence when holding back a suffix
+            while (emit_len > 0 && (((unsigned char)stop_pending[emit_len] & 0xC0u) == 0x80u)) {
+                --emit_len;
+            }
+            if (emit_len > 0) {
+                std::string safe_out = stop_pending.substr(0, emit_len);
+                stop_pending.erase(0, emit_len);
+                if (!emit_piece(safe_out, false)) { client_alive = false; return false; }
+            }
+            return true;
+        };
+
+        auto flush_stop_pending = [&]() -> bool {
+            if (stop_pending.empty()) return true;
+            std::string rem = std::move(stop_pending);
+            stop_pending.clear();
+            if (!emit_piece(rem, false)) { client_alive = false; return false; }
+            return true;
         };
 
         auto consume_token = [&](int tid) -> bool {
@@ -743,9 +1135,11 @@ inline int run_openai_http_server(NcEngine& eng,
             ++gen_cnt;
             if (tid == TekkenTokenizer::ID_THINK) {
                 if (!utf8_pending.empty()) {
-                    if (!emit_piece(utf8_pending, in_think)) { client_alive = false; return false; }
+                    bool ok_p = in_think ? emit_piece(utf8_pending, true) : feed_visible_piece(utf8_pending);
                     utf8_pending.clear();
+                    if (!ok_p) { if (!hit_stop_seq) client_alive = false; return false; }
                 }
+                if (!in_think && !flush_stop_pending()) return false;
                 in_think = true;
                 return gen_cnt < max_tokens;
             }
@@ -757,23 +1151,52 @@ inline int run_openai_http_server(NcEngine& eng,
                 in_think = false;
                 return gen_cnt < max_tokens;
             }
+            if (!in_think && tid == TekkenTokenizer::ID_TOOL_CALLS) {
+                if (!utf8_pending.empty()) {
+                    if (in_tool_call) {
+                        (in_tool_args ? cur_call_args : cur_call_name) += utf8_pending;
+                    } else if (!feed_visible_piece(utf8_pending)) {
+                        return false;
+                    }
+                    utf8_pending.clear();
+                }
+                if (!in_tool_call && !flush_stop_pending()) return false;
+                if (!flush_current_tool_call()) { client_alive = false; return false; }
+                in_tool_call = true;
+                in_tool_args = false;
+                return gen_cnt < max_tokens;
+            }
+            if (!in_think && in_tool_call && tid == TekkenTokenizer::ID_ARGS) {
+                if (!utf8_pending.empty()) {
+                    cur_call_name += utf8_pending;
+                    utf8_pending.clear();
+                }
+                in_tool_args = true;
+                return gen_cnt < max_tokens;
+            }
             utf8_pending += tok.decode_token(tid, false);
             std::string ready = flush_complete_utf8(utf8_pending);
             if (!ready.empty()) {
-                if (!emit_piece(ready, in_think)) { client_alive = false; return false; }
-            }
-            if (check_stop()) {
-                finish_reason = "stop";
-                return false;
+                if (in_think) {
+                    if (!emit_piece(ready, true)) { client_alive = false; return false; }
+                } else if (in_tool_call) {
+                    (in_tool_args ? cur_call_args : cur_call_name) += ready;
+                } else {
+                    if (!feed_visible_piece(ready)) return false;
+                }
             }
             return gen_cnt < max_tokens;
         };
 
         while (client_alive && gen_cnt < max_tokens) {
             if (!consume_token(next_id)) break;
-            if (pl.mtp_loaded && temp <= 0.0f) {
+            if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                 std::vector<int> step_toks;
-                if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
+                const bool step_ok = temp <= 0.0f
+                    ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
+                    : eng.step_mtp_sample(next_id, opts.mtp_depth, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
+                                          step_toks, err);
+                if (!step_ok) {
                     std::fprintf(stderr, "[nc-http] MTP step error: %s\n", err.c_str());
                     break;
                 }
@@ -784,22 +1207,34 @@ inline int run_openai_http_server(NcEngine& eng,
                 if (!keep_going || !client_alive || gen_cnt >= max_tokens) break;
                 next_id = step_toks.back();
             } else {
-                if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
-                                        temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+                if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                     std::fprintf(stderr, "[nc-http] decode error: %s\n", err.c_str());
                     break;
                 }
-                if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
             }
         }
-        if (client_alive && !utf8_pending.empty()) {
-            emit_piece(utf8_pending, in_think);
-            utf8_pending.clear();
+        if (client_alive && !hit_stop_seq) {
+            if (!utf8_pending.empty()) {
+                const std::string rep = "\xEF\xBF\xBD";
+                if (in_think) emit_piece(rep, true);
+                else if (in_tool_call) (in_tool_args ? cur_call_args : cur_call_name) += rep;
+                else feed_visible_piece(rep);
+                utf8_pending.clear();
+            }
+            if (in_tool_call && !flush_current_tool_call()) client_alive = false;
+            if (client_alive && !hit_stop_seq) {
+                flush_stop_pending();
+            }
+        }
+        if (!tool_calls_acc.empty() && std::string(finish_reason) == "stop") {
+            finish_reason = "tool_calls";
         }
 
         auto t_tg1 = std::chrono::steady_clock::now();
+        if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
-        const int pp_n = (int)prompt_ids.size();
+        const int pp_total_n = (int)prompt_ids.size();
+        const int pp_n = delta_n;
         const int pred_n = std::max(0, gen_cnt - 1);
         const double pp_tps = (double)pp_n / std::max(pp_ms / 1000.0, 1e-9);
         const double tg_tps = (double)pred_n / std::max(tg_ms / 1000.0, 1e-9);
@@ -810,11 +1245,11 @@ inline int run_openai_http_server(NcEngine& eng,
             ? (100.0 * (double)st.mtp_accepted / (double)st.mtp_drafted) : 0.0;
 
         std::ostringstream tail;
-        tail << "\"usage\":{\"prompt_tokens\":" << pp_n
+        tail << "\"usage\":{\"prompt_tokens\":" << pp_total_n
              << ",\"completion_tokens\":" << gen_cnt
-             << ",\"total_tokens\":" << (pp_n + gen_cnt)
-             << ",\"prompt_tokens_details\":{\"cached_tokens\":0}}"
-             << ",\"timings\":{\"cache_n\":0,\"prompt_n\":" << pp_n
+             << ",\"total_tokens\":" << (pp_total_n + gen_cnt)
+             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cache_n << "}}"
+             << ",\"timings\":{\"cache_n\":" << cache_n << ",\"prompt_n\":" << pp_n
              << ",\"prompt_ms\":" << pp_ms
              << ",\"prompt_per_second\":" << pp_tps
              << ",\"predicted_n\":" << pred_n
@@ -836,13 +1271,28 @@ inline int run_openai_http_server(NcEngine& eng,
             std::ostringstream body;
             body << "{\"id\":\"" << comp_id << "\",\"object\":\"chat.completion\",\"created\":"
                  << created_ts << ",\"model\":\"" << json_escape(model_id)
-                 << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
-                 << json_escape(content_acc) << "\"";
+                 << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":";
+            if (content_acc.empty() && !tool_calls_acc.empty()) {
+                body << "null";
+            } else {
+                body << "\"" << json_escape(content_acc) << "\"";
+            }
             if (!reasoning_acc.empty()) {
                 body << ",\"reasoning_content\":\"" << json_escape(reasoning_acc) << "\"";
             }
+            if (!tool_calls_acc.empty()) {
+                body << ",\"tool_calls\":[";
+                for (size_t i = 0; i < tool_calls_acc.size(); ++i) {
+                    if (i > 0) body << ',';
+                    body << "{\"id\":\"" << json_escape(tool_calls_acc[i].id)
+                         << "\",\"type\":\"function\",\"function\":{\"name\":\""
+                         << json_escape(tool_calls_acc[i].name) << "\",\"arguments\":\""
+                         << json_escape(tool_calls_acc[i].arguments) << "\"}}";
+                }
+                body << "]";
+            }
             body << "},\"finish_reason\":\"" << finish_reason << "\"}]," << tail.str() << "}";
-            send_json_response(cli, 200, "OK", body.str());
+            send_json_response(cli, 200, "OK", body.str(), cors_hdrs);
         }
 
         std::fprintf(stderr,

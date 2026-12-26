@@ -15,6 +15,13 @@ Examples (from the repository root):
         --out K:/AIModels/NemoChonk-GGUF
     python tools/nemochonk.py serve --model K:/AIModels/NemoChonk-GGUF/nemochonk-nano-95b-a7b-q8_0.gguf
     python tools/nemochonk.py bench --out bench/results/2026-12-17-nemochonk-v100
+
+Native Strata engine (.strata v3.1 Compact pack on the Volta ncx runtime):
+
+    python tools/nemochonk.py build-native
+    python tools/nemochonk.py fetch-pack --build compact --rate 20
+    build-nemochonk/ncx.exe run --model K:/AIModels/NemoChonk-Strata/NemoChonk-Nano-95B-A7B-Compact.strata \
+        --ids 1,36,3745,...,4 --gen 64 --ctx 8192
 """
 from __future__ import annotations
 
@@ -40,6 +47,27 @@ DEFAULT_BUILD = ROOT / "build-nemochonk"
 DEFAULT_PORT = 8080
 DEFAULT_CTX = 65536
 MODEL_NAME = "nemochonk-nano-95b-a7b-q8_0"
+
+# Native Strata NemoChonk (.strata v3.1 pack): 35.53 GiB Compact fits the 16 GB V100 + 128 GiB host
+# (routed experts ~30.7 GiB stream from RAM; the Ultra pack is 47.22 GiB).
+PACK_REPO = "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
+PACK_REVISION = "d3b310494081437ae27c6617e733d733ce43a098"
+PACK_BUILDS = {
+    "compact": ("NemoChonk-Nano-95B-A7B-Compact.strata", 38_153_666_560,
+                "27d479070590101277acbeed0efdc0c525b0ee06bbc5b14d464e208560a60812"),
+    "ultra": ("NemoChonk-Nano-95B-A7B-Ultra.strata", 50_699_124_736,
+              "ee07f145f15acf958082bae3028c328d13b88d1acc2140597dc1cffc2c84eb1c"),
+}
+PACK_AUX = [
+    ("NemoChonk-Nano-95B-A7B-DMTP5.strata", 1_075_544_064,
+     "af6e03223b72cf7533fee38bd378751f35c94bb081b6051ea75d68ab227aa86a"),
+    ("NemoChonk-Nano-95B-A7B-Vision.strata", 1_742_110_720,
+     "61441ddcea8bba6e78495407f3e85ce6b2d04b9c15a16012b664d32c4b7259bf"),
+]
+PACK_TOKENIZER = ["tekken.json", "tokenizer.json", "chat_template.jinja", "tokenizer_config.json",
+                  "generation_config.json", "config.json", "params.json", "preprocessor_config.json"]
+DEFAULT_PACKS = Path("K:/AIModels/NemoChonk-Strata")
+NATIVE_DIR = ROOT / "src" / "nemochonk"
 
 # Reuse the repository's prompt text so NemoChonk rows are comparable to the existing V100 table.
 UNIT = (
@@ -547,6 +575,145 @@ def cmd_bench(a) -> int:
     return 0
 
 
+def _sha256(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(8 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def fetch_pack_file(repo: str, rev: str, name: str, dest: Path, expected: int, sha: str,
+                    rate_mbps: float = 0.0, verify: bool = True) -> Path:
+    """Resumable HTTPS download with optional rate limit (MB/s) and SHA-256 check."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.stat().st_size == expected:
+        if not verify or _sha256(dest) == sha:
+            print(f"  {name}: present ({expected / 1073741824:.2f} GiB)", flush=True)
+            return dest
+    have = dest.stat().st_size if dest.is_file() else 0
+    if have > expected:
+        dest.unlink()
+        have = 0
+    url = f"https://huggingface.co/{repo}/resolve/{rev}/{name}"
+    headers = {"User-Agent": "strata-v100-nemochonk/1"}
+    if have:
+        headers["Range"] = f"bytes={have}-"
+    req = urllib.request.Request(url, headers=headers)
+    t0 = time.monotonic()
+    last = t0
+    prev = have
+    with urllib.request.urlopen(req, timeout=120) as r:
+        mode = "ab" if have and r.status == 206 else "wb"
+        with open(dest, mode) as f:
+            done = have if mode == "ab" else 0
+            prev = done
+            while True:
+                b = r.read(1 << 20)
+                if not b:
+                    break
+                f.write(b)
+                done += len(b)
+                now = time.monotonic()
+                if rate_mbps > 0:
+                    pause = len(b) / (rate_mbps * 1048576.0) - (now - last)
+                    if pause > 0:
+                        time.sleep(pause)
+                    last = time.monotonic()
+                if now - t0 > 5:
+                    rate = (done - prev) / (now - t0) / 1048576.0
+                    print(f"\r  {name}: {done / 1073741824:.2f}/{expected / 1073741824:.2f} GiB ({rate:.1f} MB/s)",
+                          end="", flush=True)
+                    t0, prev = now, done
+    print(flush=True)
+    if dest.stat().st_size != expected:
+        raise SystemExit(f"{name}: size {dest.stat().st_size} != expected {expected}")
+    if verify:
+        got = _sha256(dest)
+        if got != sha:
+            raise SystemExit(f"{name}: SHA-256 mismatch ({got} != {sha})")
+    return dest
+
+
+def cmd_fetch_pack(a) -> int:
+    out = Path(a.out).resolve()
+    build = a.build
+    if build not in PACK_BUILDS:
+        raise SystemExit(f"unknown build {build!r}; pick from {', '.join(PACK_BUILDS)}")
+    files = [PACK_BUILDS[build]]
+    if not a.no_aux:
+        files += PACK_AUX
+    print(f"Fetching {build} pack + aux into {out}@{PACK_REVISION[:10]} ...", flush=True)
+    for name, size, sha in files:
+        fetch_pack_file(PACK_REPO, PACK_REVISION, name, out / name, size, sha,
+                        rate_mbps=a.rate, verify=not a.no_verify)
+    if not a.no_tokenizer:
+        tok = out / "tokenizer"
+        for name in PACK_TOKENIZER:
+            dest = tok / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.is_file() and dest.stat().st_size > 0:
+                continue
+            url = f"https://huggingface.co/{PACK_REPO}/resolve/{PACK_REVISION}/tokenizer/{name}"
+            req = urllib.request.Request(url, headers={"User-Agent": "strata-v100-nemochonk/1"})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                dest.write_bytes(r.read())
+            print(f"  tokenizer/{name}: {dest.stat().st_size} B", flush=True)
+    print(f"pack ready: {out / PACK_BUILDS[build][0]}")
+    return 0
+
+
+def cmd_build_native(a) -> int:
+    """Configure and build src/nemochonk (strata-nemochonk + ncx + nc_unit_test) for Volta sm_70."""
+    build = Path(a.build_dir).resolve()
+    cmake = find_tool("cmake", r"C:\Program Files\CMake\bin\cmake.exe")
+    if not cmake:
+        raise SystemExit("cmake not found")
+    ninja = find_tool("ninja", r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe",
+                      str(ROOT.parent / "ninja.exe"), str(ROOT / "ninja.exe"))
+    targets = [t.strip() for t in a.targets.split(",") if t.strip()]
+    common = ["-S", str(NATIVE_DIR), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
+              "-DCMAKE_CUDA_ARCHITECTURES=" + str(a.cuda_arch)]
+    if ninja:
+        common = common[:4] + ["-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + ninja] + common[4:]
+    if os.name == "nt":
+        vcvars = a.vcvars or find_tool(
+            "vcvars64.bat",
+            r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
+        )
+        if not vcvars:
+            raise SystemExit("vcvars64.bat not found; pass --vcvars")
+        build.mkdir(parents=True, exist_ok=True)
+        bat = build / "configure-build.bat"
+        lines = [
+            "@echo off",
+            f'call "{vcvars}" >nul',
+            '"' + cmake + '" ' + " ".join(f'"{x}"' for x in common),
+            "if errorlevel 1 exit /b 1",
+        ]
+        if not a.configure_only:
+            lines.append('"' + cmake + '" --build "' + str(build) + '" --target ' + " ".join(targets) + f" -j {a.jobs}")
+        bat.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+        run(["cmd.exe", "/c", str(bat)])
+        if a.configure_only:
+            return 0
+    else:
+        run([cmake, *common])
+        if a.configure_only:
+            return 0
+        run([cmake, "--build", str(build), "--target", *targets, "-j", str(a.jobs)])
+    for t in targets:
+        exe = build / (t + (".exe" if os.name == "nt" else ""))
+        print(f"built {t}: {exe if exe.is_file() else '(not found)'}")
+    return 0
+
+
 def cmd_doctor(a) -> int:
     print("python:", sys.executable, sys.version.split()[0])
     for mod in ("torch", "mistral_common", "safetensors", "numpy"):
@@ -667,6 +834,25 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--out")
     m.add_argument("--monitor", action="store_true")
     m.set_defaults(func=cmd_bench)
+
+    fp_ = sub.add_parser("fetch-pack", help="download the native .strata pack (Compact/Ultra + DMTP5 + Vision + tokenizer)")
+    fp_.add_argument("--build", choices=sorted(PACK_BUILDS), default="compact")
+    fp_.add_argument("--out", default=str(DEFAULT_PACKS))
+    fp_.add_argument("--rate", type=float, default=0.0, help="download rate limit in MB/s (0 = unlimited)")
+    fp_.add_argument("--no-aux", action="store_true", help="skip the DMTP5 and Vision shards")
+    fp_.add_argument("--no-tokenizer", action="store_true")
+    fp_.add_argument("--no-verify", action="store_true", help="skip the SHA-256 checks")
+    fp_.set_defaults(func=cmd_fetch_pack)
+
+    bn = sub.add_parser("build-native", help="build src/nemochonk (strata-nemochonk, ncx, nc_unit_test) for Volta sm_70")
+    bn.add_argument("--build-dir", default=str(ROOT / "build-nemochonk"))
+    bn.add_argument("--cuda-arch", default="70", help="CMAKE_CUDA_ARCHITECTURES (default: 70 = V100)")
+    bn.add_argument("--nvcc")
+    bn.add_argument("--vcvars")
+    bn.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 2))
+    bn.add_argument("--targets", default="ncx,nc_unit_test,strata-nemochonk")
+    bn.add_argument("--configure-only", action="store_true")
+    bn.set_defaults(func=cmd_build_native)
 
     d = sub.add_parser("doctor", help="print toolchain and device checks")
     d.add_argument("--llama-dir")

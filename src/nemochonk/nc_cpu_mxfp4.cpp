@@ -2,8 +2,19 @@
 #include "nc_cpu_mxfp4.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+
+#if defined(__linux__)
+#include <sched.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <set>
+#include <string>
+#endif
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
@@ -34,14 +45,15 @@ bool nc_cpu_has_avx2() noexcept {
     __cpuid(regs, 1);
     bool osxsave = (regs[2] & (1 << 27)) != 0;
     bool avx     = (regs[2] & (1 << 28)) != 0;
+    bool f16c    = (regs[2] & (1 << 29)) != 0;
     bool fma     = (regs[2] & (1 << 12)) != 0;
-    if (!osxsave || !avx || !fma) return false;
+    if (!osxsave || !avx || !f16c || !fma) return false;
     unsigned long long xcr0 = _xgetbv(0);
     if ((xcr0 & 0x6ULL) != 0x6ULL) return false;
     __cpuidex(regs, 7, 0);
     return (regs[1] & (1 << 5)) != 0;
 #elif defined(__GNUC__) || defined(__clang__)
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
 #else
     return false;
 #endif
@@ -251,8 +263,8 @@ inline void kquant_row_multi_tok_scalar(NcQuantType qt, const uint8_t* row,
             const uint8_t* qs = p + 16;
             for (int g = 0; g < 4; ++g) {
                 uint8_t sc0, m0, sc1, m1;
-                nc_dq::get_scale_min_k4(2 * g,     sc, sc0, m0);
-                nc_dq::get_scale_min_k4(2 * g + 1, sc, sc1, m1);
+                nc_dq::k4_scale_min(2 * g,     sc, sc0, m0);
+                nc_dq::k4_scale_min(2 * g + 1, sc, sc1, m1);
                 const float d0 = d * (float)sc0, n0 = dmin * (float)m0;
                 const float d1 = d * (float)sc1, n1 = dmin * (float)m1;
                 for (int m = 0; m < cnt; ++m) {
@@ -279,8 +291,8 @@ inline void kquant_row_multi_tok_scalar(NcQuantType qt, const uint8_t* row,
             const uint8_t* qs = p + 48;
             for (int g = 0; g < 4; ++g) {
                 uint8_t sc0, m0, sc1, m1;
-                nc_dq::get_scale_min_k4(2 * g,     sc, sc0, m0);
-                nc_dq::get_scale_min_k4(2 * g + 1, sc, sc1, m1);
+                nc_dq::k4_scale_min(2 * g,     sc, sc0, m0);
+                nc_dq::k4_scale_min(2 * g + 1, sc, sc1, m1);
                 const float d0 = d * (float)sc0, n0 = dmin * (float)m0;
                 const float d1 = d * (float)sc1, n1 = dmin * (float)m1;
                 for (int m = 0; m < cnt; ++m) {
@@ -375,6 +387,111 @@ inline void kquant_row_multi_tok_scalar(NcQuantType qt, const uint8_t* row,
                 acc[m] += (dw * a.d) * (float)dot;
             }
         }
+    } else if (qt == NcQuantType::Q2_K) {
+        const int nsb = K >> 8;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* p = row + (size_t)sb * 84u;
+            const uint8_t* sc = p;
+            const uint8_t* qs = p + 16;
+            const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(p + 80));
+            const float dmin = nc_dq::fp16_to_f32(nc_dq::rd_u16(p + 82));
+            int8_t q[256];
+            int is = 0;
+            for (int n = 0; n < 2; ++n) {
+                const uint8_t* qptr = qs + 32 * n;
+                for (int shift = 0; shift < 8; shift += 2) {
+                    for (int l = 0; l < 16; ++l) {
+                        q[128 * n + 16 * shift + l]      = (int8_t)((qptr[l] >> shift) & 3u);
+                        q[128 * n + 16 * shift + 16 + l] = (int8_t)((qptr[l + 16] >> shift) & 3u);
+                    }
+                    is += 2;
+                }
+            }
+            (void)is;
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1* a = act_ptrs[m] + (sb << 3);
+                for (int b = 0; b < 8; ++b) {
+                    const uint8_t s0 = sc[2 * b], s1 = sc[2 * b + 1];
+                    int lo16 = 0, hi16 = 0, sum_a_lo = 0, sum_a_hi = 0;
+                    for (int l = 0; l < 16; ++l) {
+                        lo16 += (int)q[32 * b + l]      * (int)a[b].qs[l];
+                        hi16 += (int)q[32 * b + 16 + l] * (int)a[b].qs[16 + l];
+                        sum_a_lo += (int)a[b].qs[l];
+                        sum_a_hi += (int)a[b].qs[16 + l];
+                    }
+                    acc[m] += a[b].d * (d * ((float)(s0 & 15u) * (float)lo16 + (float)(s1 & 15u) * (float)hi16)
+                                        - dmin * ((float)(s0 >> 4) * (float)sum_a_lo + (float)(s1 >> 4) * (float)sum_a_hi));
+                }
+            }
+        }
+    } else if (qt == NcQuantType::Q4_0) {
+        const int nb = K >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 18u;
+            const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(p));
+            const uint8_t* qs = p + 2;
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1& a = act_ptrs[m][b];
+                int dot = 0;
+                for (int j = 0; j < 16; ++j) {
+                    dot += ((int)(qs[j] & 15u) - 8) * (int)a.qs[j] + ((int)(qs[j] >> 4) - 8) * (int)a.qs[j + 16];
+                }
+                acc[m] += (d * a.d) * (float)dot;
+            }
+        }
+    } else if (qt == NcQuantType::Q4_1) {
+        const int nb = K >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 20u;
+            const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(p));
+            const float mn = nc_dq::fp16_to_f32(nc_dq::rd_u16(p + 2));
+            const uint8_t* qs = p + 4;
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1& a = act_ptrs[m][b];
+                int dot = 0;
+                for (int j = 0; j < 16; ++j) {
+                    dot += (int)(qs[j] & 15u) * (int)a.qs[j] + (int)(qs[j] >> 4) * (int)a.qs[j + 16];
+                }
+                acc[m] += (d * a.d) * (float)dot + mn * a.s;
+            }
+        }
+    } else if (qt == NcQuantType::Q5_0) {
+        const int nb = K >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 22u;
+            const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(p));
+            const uint32_t qh = nc_dq::rd_u32(p + 2);
+            const uint8_t* qs = p + 6;
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1& a = act_ptrs[m][b];
+                int dot = 0;
+                for (int j = 0; j < 16; ++j) {
+                    const int x0 = (int)((qs[j] & 15u) | (((qh >> j) << 4) & 0x10u)) - 16;
+                    const int x1 = (int)((qs[j] >> 4)  | ((qh >> (j + 12)) & 0x10u)) - 16;
+                    dot += x0 * (int)a.qs[j] + x1 * (int)a.qs[j + 16];
+                }
+                acc[m] += (d * a.d) * (float)dot;
+            }
+        }
+    } else if (qt == NcQuantType::Q5_1) {
+        const int nb = K >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 24u;
+            const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(p));
+            const float mn = nc_dq::fp16_to_f32(nc_dq::rd_u16(p + 2));
+            const uint32_t qh = nc_dq::rd_u32(p + 4);
+            const uint8_t* qs = p + 8;
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1& a = act_ptrs[m][b];
+                int dot = 0;
+                for (int j = 0; j < 16; ++j) {
+                    const int x0 = (int)((qs[j] & 15u) | (((qh >> j) << 4) & 0x10u));
+                    const int x1 = (int)((qs[j] >> 4)  | ((qh >> (j + 12)) & 0x10u));
+                    dot += x0 * (int)a.qs[j] + x1 * (int)a.qs[j + 16];
+                }
+                acc[m] += (d * a.d) * (float)dot + mn * a.s;
+            }
+        }
     }
     for (int m = 0; m < cnt; ++m) out_m[m] = acc[m];
 }
@@ -389,6 +506,25 @@ void nc_quant_f32_to_q8_1_cpu(const float* x, NcCpuActQ8_1* out, int K) noexcept
     }
 #endif
     quant_f32_to_q8_1_scalar(x, out, K);
+}
+
+void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept {
+#if defined(NC_HAVE_AVX2_TU)
+    if (nc_cpu_has_avx2() && n >= 8) {
+        nc_f32_to_bf16_avx2_impl(src, dst, n);
+        return;
+    }
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t u = 0;
+        std::memcpy(&u, src + i, 4);
+        if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+            dst[i] = static_cast<uint16_t>((u >> 16) | 0x0040u);
+        } else {
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            dst[i] = static_cast<uint16_t>(u >> 16);
+        }
+    }
 }
 
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
@@ -415,11 +551,63 @@ float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ
     return out;
 }
 
+#if defined(__linux__)
+namespace {
+
+// The logical CPUs in this process's affinity mask, or an empty list if it cannot be read.
+std::vector<int> affinity_cpus() {
+    std::vector<int> cpus;
+    long n = std::max<long>(sysconf(_SC_NPROCESSORS_CONF), CPU_SETSIZE);
+    for (int attempt = 0; attempt < 6; ++attempt, n *= 2) {   // EINVAL: the kernel's mask is wider, grow the set
+        cpu_set_t* set = CPU_ALLOC(n);
+        if (set == nullptr) break;
+        const size_t bytes = CPU_ALLOC_SIZE(n);
+        CPU_ZERO_S(bytes, set);
+        const int rc = sched_getaffinity(0, bytes, set);
+        const int err = errno;
+        if (rc == 0) {
+            for (long c = 0; c < n; ++c)
+                if (CPU_ISSET_S(c, bytes, set)) cpus.push_back(static_cast<int>(c));
+        }
+        CPU_FREE(set);
+        if (rc == 0 || err != EINVAL) break;
+    }
+    return cpus;
+}
+
+}  // namespace
+#endif
+
+int nc_usable_cpu_count() {
+#if defined(__linux__)
+    const std::vector<int> cpus = affinity_cpus();
+    if (!cpus.empty()) return static_cast<int>(cpus.size());
+#endif
+    return std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+}
+
+// hardware_concurrency() counts every online CPU, including those a container cpuset or taskset forbids. The
+// pool's workers spin while they wait, so more workers than allowed CPUs is very costly (a 15-CPU cpuset on a
+// 32-thread host: 30 threads, decode at ~34 instead of ~80 tok/s). On Linux, size the pool from the affinity mask:
+// keep three logical CPUs free for the engine thread, async coordinator, and OS while preserving SMT memory-latency
+// hiding on multi-channel DDR4/DDR5 workstations (measured +10.5% to +13.6% faster prefill on 12c/24t Threadripper
+// vs capping to physical cores - 1).
+int nc_auto_cpu_threads() {
+#if defined(__linux__)
+    const std::vector<int> cpus = affinity_cpus();
+    if (!cpus.empty()) {
+        const int n = static_cast<int>(cpus.size());
+        return std::max(1, n - 3);
+    }
+#endif
+    const int hc = static_cast<int>(std::thread::hardware_concurrency());
+    return std::max(1, hc > 4 ? hc - 2 : hc);   // previous default (non-Linux, or the mask could not be read)
+}
+
 CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     use_avx2_ = nc_cpu_has_avx2();
     if (num_threads <= 0) {
-        int hc = static_cast<int>(std::thread::hardware_concurrency());
-        num_threads_ = std::max(1, hc > 4 ? hc - 2 : hc);
+        num_threads_ = nc_auto_cpu_threads();
     } else {
         num_threads_ = std::max(1, num_threads);
     }
@@ -433,8 +621,16 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
 CpuMxfp4Pool::~CpuMxfp4Pool() {
     wait_groups_async();
     stop_.store(true, std::memory_order_release);
-    epoch_.fetch_add(1, std::memory_order_release);
-    async_epoch_.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(worker_mu_);
+        epoch_.fetch_add(1, std::memory_order_release);
+    }
+    worker_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        async_epoch_.fetch_add(1, std::memory_order_release);
+    }
+    async_cv_.notify_all();
     if (async_thread_.joinable()) async_thread_.join();
     for (auto& w : workers_) if (w.joinable()) w.join();
 }
@@ -444,14 +640,36 @@ void CpuMxfp4Pool::async_loop() {
     while (true) {
         uint64_t cur = async_epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
+            bool woke = false;
             for (int spin = 0; spin < 2000; ++spin) {
                 cur = async_epoch_.load(std::memory_order_acquire);
-                if (cur != seen) break;
+                if (cur != seen) { woke = true; break; }
                 cpu_relax();
             }
-            if (cur == seen) {
-                std::this_thread::yield();
-                continue;
+            if (!woke && !stop_.load(std::memory_order_acquire)) {
+                const auto yield_start = std::chrono::steady_clock::now();
+                for (int y = 0; ; ++y) {
+                    std::this_thread::yield();
+                    cur = async_epoch_.load(std::memory_order_acquire);
+                    if (cur != seen) { woke = true; break; }
+                    if (stop_.load(std::memory_order_acquire)) break;
+                    if ((y & 63) == 63 &&
+                        std::chrono::steady_clock::now() - yield_start >= std::chrono::milliseconds(5)) {
+                        break;
+                    }
+                }
+            }
+            if (!woke) {
+                if (stop_.load(std::memory_order_acquire)) break;
+                std::unique_lock<std::mutex> lk(async_mu_);
+                async_sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                async_cv_.wait(lk, [&]() {
+                    return async_epoch_.load(std::memory_order_seq_cst) != seen ||
+                           stop_.load(std::memory_order_seq_cst);
+                });
+                async_sleeping_.fetch_sub(1, std::memory_order_relaxed);
+                cur = async_epoch_.load(std::memory_order_acquire);
+                if (cur == seen && stop_.load(std::memory_order_acquire)) break;
             }
         }
         seen = cur;
@@ -478,7 +696,11 @@ void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups
     async_inter_dim_ = inter_dim;
     async_clamp_ = clamp_scale;
     async_done_.store(false, std::memory_order_release);
-    async_epoch_.fetch_add(1, std::memory_order_release);
+    async_epoch_.fetch_add(1, std::memory_order_seq_cst);
+    if (async_sleeping_.load(std::memory_order_seq_cst) > 0) {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        async_cv_.notify_one();
+    }
 }
 
 void CpuMxfp4Pool::wait_groups_async() {
@@ -496,14 +718,36 @@ void CpuMxfp4Pool::worker_loop(int tid) {
     while (true) {
         uint64_t cur = epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
+            bool woke = false;
             for (int spin = 0; spin < 2000; ++spin) {
                 cur = epoch_.load(std::memory_order_acquire);
-                if (cur != seen) break;
+                if (cur != seen) { woke = true; break; }
                 cpu_relax();
             }
-            if (cur == seen) {
-                std::this_thread::yield();
-                continue;
+            if (!woke && !stop_.load(std::memory_order_acquire)) {
+                const auto yield_start = std::chrono::steady_clock::now();
+                for (int y = 0; ; ++y) {
+                    std::this_thread::yield();
+                    cur = epoch_.load(std::memory_order_acquire);
+                    if (cur != seen) { woke = true; break; }
+                    if (stop_.load(std::memory_order_acquire)) break;
+                    if ((y & 63) == 63 &&
+                        std::chrono::steady_clock::now() - yield_start >= std::chrono::milliseconds(5)) {
+                        break;
+                    }
+                }
+            }
+            if (!woke) {
+                if (stop_.load(std::memory_order_acquire)) break;
+                std::unique_lock<std::mutex> lk(worker_mu_);
+                sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
+                worker_cv_.wait(lk, [&]() {
+                    return epoch_.load(std::memory_order_seq_cst) != seen ||
+                           stop_.load(std::memory_order_seq_cst);
+                });
+                sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
+                cur = epoch_.load(std::memory_order_acquire);
+                if (cur == seen && stop_.load(std::memory_order_acquire)) break;
             }
         }
         seen = cur;
@@ -634,6 +878,18 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             nc_quant_f32_to_q8_1_cpu(
                 inter_buf_.data() + static_cast<size_t>(idx) * I,
                 kq_inter_q8_.data() + static_cast<size_t>(idx) * kq_per_I, I);
+        }
+    } else if (p == 3) {
+        const size_t out_elems = static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
+        const size_t span = (out_elems + static_cast<size_t>(num_threads_) - 1) / static_cast<size_t>(num_threads_);
+        const size_t i0 = std::min(static_cast<size_t>(tid) * span, out_elems);
+        const size_t i1 = std::min(i0 + span, out_elems);
+        for (size_t b = i0; b < i1; b += 256) {
+            const size_t e = std::min(b + 256, i1);
+            for (int t = 0; t < num_threads_; ++t) {
+                const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
+                for (size_t i = b; i < e; ++i) cur_out_[i] += src[i];
+            }
         }
     } else {
         constexpr int TILE = 32;
@@ -804,7 +1060,13 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         phase_.store(ph, std::memory_order_relaxed);
         next_work_.store(0, std::memory_order_relaxed);
         done_count_.store(0, std::memory_order_release);
-        if (num_threads_ > 1) epoch_.fetch_add(1, std::memory_order_release);
+        if (num_threads_ > 1) {
+            epoch_.fetch_add(1, std::memory_order_seq_cst);
+            if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
+                std::lock_guard<std::mutex> lk(worker_mu_);
+                worker_cv_.notify_all();
+            }
+        }
         run_single_range(0);
         while (done_count_.load(std::memory_order_acquire) < num_threads_ - 1) {
             cpu_relax();
@@ -826,9 +1088,13 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     run_phase(1);
 
     const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
-    for (int t = 0; t < num_threads_; ++t) {
-        const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
-        for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
+    if (out_elems >= 4096 && num_threads_ > 1) {
+        run_phase(3);
+    } else {
+        for (int t = 0; t < num_threads_; ++t) {
+            const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
+            for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
+        }
     }
 }
 

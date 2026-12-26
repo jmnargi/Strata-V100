@@ -71,14 +71,8 @@ inline int dot_u8s8_sum32_avx2(__m256i u, __m256i s) noexcept {
     return hsum256_epi32_avx2(p32);
 }
 
-inline void get_scale_min_k4_avx2(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
-    if (j < 4) {
-        d = q[j] & 63u;
-        m = q[j + 4] & 63u;
-    } else {
-        d = (uint8_t)((q[j + 4] & 15u) | ((q[j - 4] >> 6) << 4));
-        m = (uint8_t)((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
-    }
+inline void k4_scale_min_avx2(int j, const uint8_t* s, uint8_t& sc, uint8_t& mn) noexcept {
+    nc_dq::k4_scale_min(j, s, sc, mn);
 }
 
 }  // namespace
@@ -275,8 +269,8 @@ void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
         float ds[8], mn[8];
         for (int g = 0; g < 4; ++g) {
             uint8_t sc0, m0, sc1, m1;
-            get_scale_min_k4_avx2(2 * g,     sc, sc0, m0);
-            get_scale_min_k4_avx2(2 * g + 1, sc, sc1, m1);
+            k4_scale_min_avx2(2 * g,     sc, sc0, m0);
+            k4_scale_min_avx2(2 * g + 1, sc, sc1, m1);
             ds[2 * g]     = d * (float)sc0; mn[2 * g]     = dmin * (float)m0;
             ds[2 * g + 1] = d * (float)sc1; mn[2 * g + 1] = dmin * (float)m1;
             __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs + 32 * g));
@@ -319,8 +313,8 @@ void nc_q5k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
         float ds[8], mn[8];
         for (int g = 0; g < 4; ++g) {
             uint8_t sc0, m0, sc1, m1v;
-            get_scale_min_k4_avx2(2 * g,     sc, sc0, m0);
-            get_scale_min_k4_avx2(2 * g + 1, sc, sc1, m1v);
+            k4_scale_min_avx2(2 * g,     sc, sc0, m0);
+            k4_scale_min_avx2(2 * g + 1, sc, sc1, m1v);
             ds[2 * g]     = d * (float)sc0; mn[2 * g]     = dmin * (float)m0;
             ds[2 * g + 1] = d * (float)sc1; mn[2 * g + 1] = dmin * (float)m1v;
             __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs + 32 * g));
@@ -424,14 +418,19 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
                 av[4 * n + k] = _mm256_abs_epi8(qv[4 * n + k]);
             }
         }
+        __m256i scv[8];
+        for (int b = 0; b < 8; ++b) {
+            // low 128-bit lane = first 16 weights (scale sc[2b]), high lane = next 16 (scale sc[2b+1])
+            scv[b] = _mm256_set_m128i(_mm_set1_epi16((short)sc[2 * b + 1]), _mm_set1_epi16((short)sc[2 * b]));
+        }
         for (int m = 0; m < cnt; ++m) {
             const NcCpuActQ8_1* a = act_ptrs[m] + (sb << 3);
             float s = acc[m];
             for (int b = 0; b < 8; ++b) {
                 __m256i aq = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a[b].qs));
-                int lo16, hi16;
-                dot_u8s8_halves_avx2(av[b], _mm256_sign_epi8(aq, qv[b]), lo16, hi16);
-                s += (d * a[b].d) * (float)(sc[2 * b] * lo16 + sc[2 * b + 1] * hi16);
+                const __m256i p16 = _mm256_maddubs_epi16(av[b], _mm256_sign_epi8(aq, qv[b]));
+                const int dot = hsum256_epi32_avx2(_mm256_madd_epi16(p16, scv[b]));
+                s += (d * a[b].d) * (float)dot;
             }
             acc[m] = s;
         }
@@ -465,6 +464,37 @@ void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* con
     (void)row; (void)act_ptrs; (void)K;
     for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f;
 #endif
+}
+
+void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept {
+    size_t i = 0;
+    const __m256i v_abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
+    const __m256i v_exp_mask = _mm256_set1_epi32(0x7F800000);
+    const __m256i v_round    = _mm256_set1_epi32(0x7FFF);
+    const __m256i v_one      = _mm256_set1_epi32(1);
+    const __m256i v_qnan     = _mm256_set1_epi32(0x0040);
+    for (; i + 8 <= n; i += 8) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        const __m256i abs_v = _mm256_and_si256(v, v_abs_mask);
+        const __m256i is_nan = _mm256_cmpgt_epi32(abs_v, v_exp_mask);
+        const __m256i hi16 = _mm256_srli_epi32(v, 16);
+        const __m256i lsb = _mm256_and_si256(hi16, v_one);
+        const __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(v, v_round), lsb), 16);
+        const __m256i nan_val = _mm256_or_si256(hi16, v_qnan);
+        const __m256i res32 = _mm256_blendv_epi8(rounded, nan_val, is_nan);
+        const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(res32, res32), 0xD8);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm256_castsi256_si128(packed));
+    }
+    for (; i < n; ++i) {
+        uint32_t u = 0;
+        std::memcpy(&u, src + i, 4);
+        if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+            dst[i] = static_cast<uint16_t>((u >> 16) | 0x0040u);
+        } else {
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            dst[i] = static_cast<uint16_t>(u >> 16);
+        }
+    }
 }
 
 }  // namespace strata::nemochonk

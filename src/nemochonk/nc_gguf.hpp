@@ -1,8 +1,10 @@
-// engine/src/nemochonk/nc_gguf.hpp - Clean-room multi-shard GGUF v2/v3 reader & K-quant geometry/dequant helpers.
-// Strictly zero llama.cpp / zero external library dependencies. Thread-safe POSIX pread() / portable fallback.
+// engine/src/nemochonk/nc_gguf.hpp - Multi-shard GGUF v2/v3 reader & K-quant geometry/dequant helpers.
+// Own multi-shard GGUF reader, no external library dependency. Thread-safe POSIX pread() / portable fallback.
 #pragma once
 
+
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -36,6 +38,11 @@ enum class NcQuantType : uint8_t {
     S4_K      = 11,  // Strata S4_K (256 elems, 134 B, fwht64)
     S3_K      = 12,  // Strata S3_K (256 elems, 102 B, fwht64)
     S2_K      = 13,  // Strata S2_K (256 elems, 70 B, fwht64)
+    Q2_K      = 17,  // 256 elems, 84 B
+    Q4_0      = 24,  // 32 elems, 18 B
+    Q4_1      = 25,  // 32 elems, 20 B
+    Q5_0      = 26,  // 32 elems, 22 B
+    Q5_1      = 27,  // 32 elems, 24 B
     UNKNOWN   = 255
 };
 
@@ -43,7 +50,12 @@ inline bool nc_qtype_from_gguf(uint32_t gid, NcQuantType& out) noexcept {
     switch (gid) {
         case 0:  out = NcQuantType::F32;       return true;
         case 1:  out = NcQuantType::F16;       return true;
+        case 2:  out = NcQuantType::Q4_0;      return true;
+        case 3:  out = NcQuantType::Q4_1;      return true;
+        case 6:  out = NcQuantType::Q5_0;      return true;
+        case 7:  out = NcQuantType::Q5_1;      return true;
         case 8:  out = NcQuantType::Q8_0;      return true;
+        case 10: out = NcQuantType::Q2_K;      return true;
         case 11: out = NcQuantType::Q3_K;      return true;
         case 12: out = NcQuantType::Q4_K;      return true;
         case 13: out = NcQuantType::Q5_K;      return true;
@@ -60,7 +72,12 @@ inline const char* nc_qtype_name(NcQuantType qt) noexcept {
         case NcQuantType::FP8_B32:   return "FP8_B32";
         case NcQuantType::F32:       return "F32";
         case NcQuantType::F16:       return "F16";
+        case NcQuantType::Q4_0:      return "Q4_0";
+        case NcQuantType::Q4_1:      return "Q4_1";
+        case NcQuantType::Q5_0:      return "Q5_0";
+        case NcQuantType::Q5_1:      return "Q5_1";
         case NcQuantType::Q8_0:      return "Q8_0";
+        case NcQuantType::Q2_K:      return "Q2_K";
         case NcQuantType::Q3_K:      return "Q3_K";
         case NcQuantType::Q4_K:      return "Q4_K";
         case NcQuantType::Q5_K:      return "Q5_K";
@@ -80,16 +97,22 @@ inline int nc_qtype_block_elems(NcQuantType qt) noexcept {
         case NcQuantType::F16:
         case NcQuantType::BF16:      return 1;
         case NcQuantType::FP8_B32:
+        case NcQuantType::Q4_0:
+        case NcQuantType::Q4_1:
+        case NcQuantType::Q5_0:
+        case NcQuantType::Q5_1:
         case NcQuantType::Q8_0:
         case NcQuantType::MXFP4_OCP:
         case NcQuantType::MXFP4_BLK: return 32;
+        case NcQuantType::Q2_K:
         case NcQuantType::Q3_K:
         case NcQuantType::Q4_K:
         case NcQuantType::Q5_K:
         case NcQuantType::Q6_K:
         case NcQuantType::S4_K:
         case NcQuantType::S3_K:
-        case NcQuantType::S2_K:      return 256;
+        case NcQuantType::S2_K:
+        return 256;
         default:                     return 0;
     }
 }
@@ -100,7 +123,12 @@ inline size_t nc_qtype_block_bytes(NcQuantType qt) noexcept {
         case NcQuantType::F16:
         case NcQuantType::BF16:      return 2;
         case NcQuantType::FP8_B32:   return 33;   // 32B FP8 + 1B UE8M0
+        case NcQuantType::Q4_0:      return 18;
+        case NcQuantType::Q4_1:      return 20;
+        case NcQuantType::Q5_0:      return 22;
+        case NcQuantType::Q5_1:      return 24;
         case NcQuantType::Q8_0:      return 34;
+        case NcQuantType::Q2_K:      return 84;
         case NcQuantType::Q3_K:      return 110;
         case NcQuantType::Q4_K:      return 144;
         case NcQuantType::Q5_K:      return 176;
@@ -117,14 +145,18 @@ inline size_t nc_qtype_block_bytes(NcQuantType qt) noexcept {
 inline size_t nc_qtype_row_bytes(NcQuantType qt, int64_t K) noexcept {
     const int be = nc_qtype_block_elems(qt);
     const size_t bb = nc_qtype_block_bytes(qt);
-    if (be <= 0 || bb == 0 || (K % be) != 0) return 0;
-    return (size_t)(K / be) * bb;
+    if (K <= 0 || be <= 0 || bb == 0 || (K % be) != 0) return 0;
+    const uint64_t nblk = (uint64_t)(K / be);
+    if (nblk > (uint64_t)(SIZE_MAX / bb)) return 0;
+    return (size_t)nblk * bb;
 }
 
 inline bool nc_qtype_is_kquant(NcQuantType qt) noexcept {
-    return qt == NcQuantType::Q8_0 || qt == NcQuantType::Q3_K ||
-           qt == NcQuantType::Q4_K || qt == NcQuantType::Q5_K ||
-           qt == NcQuantType::Q6_K;
+    return qt == NcQuantType::Q4_0 || qt == NcQuantType::Q4_1 ||
+           qt == NcQuantType::Q5_0 || qt == NcQuantType::Q5_1 ||
+           qt == NcQuantType::Q8_0 || qt == NcQuantType::Q2_K ||
+           qt == NcQuantType::Q3_K || qt == NcQuantType::Q4_K ||
+           qt == NcQuantType::Q5_K || qt == NcQuantType::Q6_K;
 }
 
 inline bool nc_qtype_is_sk(NcQuantType qt) noexcept {
@@ -184,14 +216,18 @@ inline float e8m0_to_f32(uint8_t e) noexcept {
     float f; std::memcpy(&f, &u, 4); return f;
 }
 
-inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
+// 6-bit (scale, min) pair number j (0..7) of a Q4_K / Q5_K block: s points at its 12 scale bytes.
+// Pairs 0..3 are the low 6 bits of bytes 0..3 (scales) and 4..7 (mins); pairs 4..7 keep their low 4 bits in
+// byte 8+i (scale: low nibble, min: high nibble) and their top 2 bits in the two high bits of byte i (scale) and byte 4+i (min), i = j-4.
+inline void k4_scale_min(int j, const uint8_t* s, uint8_t& sc, uint8_t& mn) noexcept {
     if (j < 4) {
-        d = q[j] & 63u;
-        m = q[j + 4] & 63u;
-    } else {
-        d = (uint8_t)((q[j + 4] & 15u) | ((q[j - 4] >> 6) << 4));
-        m = (uint8_t)((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+        sc = (uint8_t)(s[j] & 0x3Fu);
+        mn = (uint8_t)(s[j + 4] & 0x3Fu);
+        return;
     }
+    const int i = j - 4;
+    sc = (uint8_t)((s[8 + i] & 0x0Fu) | ((s[i] >> 6) << 4));
+    mn = (uint8_t)((s[8 + i] >> 4) | ((s[4 + i] >> 6) << 4));
 }
 
 inline void dequant_q8_0_block(const uint8_t* b, float* out) noexcept {
@@ -199,68 +235,56 @@ inline void dequant_q8_0_block(const uint8_t* b, float* out) noexcept {
     for (int i = 0; i < 32; ++i) out[i] = (float)(int8_t)b[2 + i] * d;
 }
 
+// Q4_K, 144 B / 256 elements: d, dmin (fp16), 12 scale bytes, 128 nibble bytes.  Sub-block j = 2*(e/64) + (e%64)/32 has 32 elements;
+// even sub-blocks use the low nibbles of qs[32*(j/2) ..+32], odd ones the high nibbles of the same bytes.
 inline void dequant_q4_k_block(const uint8_t* b, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(b));
     const float dmin = fp16_to_f32(rd_u16(b + 2));
     const uint8_t* sc = b + 4;
     const uint8_t* qs = b + 16;
-    for (int g = 0; g < 4; ++g) {
-        uint8_t sc0, m0, sc1, m1;
-        get_scale_min_k4(2 * g,     sc, sc0, m0);
-        get_scale_min_k4(2 * g + 1, sc, sc1, m1);
-        const float d0 = d * (float)sc0, n0 = dmin * (float)m0;
-        const float d1 = d * (float)sc1, n1 = dmin * (float)m1;
-        for (int l = 0; l < 32; ++l) {
-            const uint8_t v = qs[32 * g + l];
-            out[64 * g + l]      = d0 * (float)(v & 15u) - n0;
-            out[64 * g + 32 + l] = d1 * (float)(v >> 4)  - n1;
-        }
+    for (int e = 0; e < 256; ++e) {
+        const int j = (e >> 5);                    // sub-block 0..7
+        const uint8_t byte = qs[((j >> 1) << 5) + (e & 31)];
+        const uint32_t n = (j & 1) ? (uint32_t)(byte >> 4) : (uint32_t)(byte & 15u);
+        uint8_t s, m;
+        k4_scale_min(j, sc, s, m);
+        out[e] = (d * (float)s) * (float)n - (dmin * (float)m);
     }
 }
 
+// Q5_K, 176 B / 256 elements: as Q4_K plus 32 bytes qh whose bit j of byte (e%32) is the 5th bit of element e in sub-block j.
 inline void dequant_q5_k_block(const uint8_t* b, float* out) noexcept {
     const float d = fp16_to_f32(rd_u16(b));
     const float dmin = fp16_to_f32(rd_u16(b + 2));
     const uint8_t* sc = b + 4;
     const uint8_t* qh = b + 16;
     const uint8_t* qs = b + 48;
-    for (int g = 0; g < 4; ++g) {
-        uint8_t sc0, m0, sc1, m1;
-        get_scale_min_k4(2 * g,     sc, sc0, m0);
-        get_scale_min_k4(2 * g + 1, sc, sc1, m1);
-        const float d0 = d * (float)sc0, n0 = dmin * (float)m0;
-        const float d1 = d * (float)sc1, n1 = dmin * (float)m1;
-        for (int l = 0; l < 32; ++l) {
-            const uint8_t v = qs[32 * g + l];
-            const int q0 = (int)(v & 15u) | (int)(((qh[l] >> (2 * g)) & 1u) << 4);
-            const int q1 = (int)(v >> 4)  | (int)(((qh[l] >> (2 * g + 1)) & 1u) << 4);
-            out[64 * g + l]      = d0 * (float)q0 - n0;
-            out[64 * g + 32 + l] = d1 * (float)q1 - n1;
-        }
+    for (int e = 0; e < 256; ++e) {
+        const int j = (e >> 5);
+        const int l = e & 31;
+        const uint8_t byte = qs[((j >> 1) << 5) + l];
+        const uint32_t n = ((j & 1) ? (uint32_t)(byte >> 4) : (uint32_t)(byte & 15u)) | ((uint32_t)((qh[l] >> j) & 1u) << 4);
+        uint8_t s, m;
+        k4_scale_min(j, sc, s, m);
+        out[e] = (d * (float)s) * (float)(int)n - (dmin * (float)m);
     }
 }
 
+// Q6_K, 210 B / 256 elements: ql[128] (4 low bits), qh[64] (2 high bits), 16 int8 scales (one per 16 elements), d (fp16) at byte 208.
+// Element e: half h = e/128, quarter s = (e%128)/32, lane l = e%32.  Low bits: ql[64h + l + 32*(s&1)], low nibble for s<2 and high nibble for s>=2.
+// High bits: (qh[32h + l] >> 2s) & 3.  Scale: sc[8h + l/16 + 2s].
 inline void dequant_q6_k_block(const uint8_t* b, float* out) noexcept {
     const uint8_t* ql = b;
     const uint8_t* qh = b + 128;
     const int8_t*  sc = reinterpret_cast<const int8_t*>(b + 192);
     const float d = fp16_to_f32(rd_u16(b + 208));
-    for (int n = 0; n < 2; ++n) {
-        const uint8_t* qln = ql + 64 * n;
-        const uint8_t* qhn = qh + 32 * n;
-        const int8_t*  scn = sc + 8 * n;
-        float* y = out + 128 * n;
-        for (int l = 0; l < 32; ++l) {
-            const int is = l >> 4;
-            const int q1 = (int)((qln[l] & 0x0Fu)      | (((qhn[l] >> 0) & 3u) << 4)) - 32;
-            const int q2 = (int)((qln[l + 32] & 0x0Fu) | (((qhn[l] >> 2) & 3u) << 4)) - 32;
-            const int q3 = (int)((qln[l] >> 4)         | (((qhn[l] >> 4) & 3u) << 4)) - 32;
-            const int q4 = (int)((qln[l + 32] >> 4)    | (((qhn[l] >> 6) & 3u) << 4)) - 32;
-            y[l +  0] = d * (float)scn[is + 0] * (float)q1;
-            y[l + 32] = d * (float)scn[is + 2] * (float)q2;
-            y[l + 64] = d * (float)scn[is + 4] * (float)q3;
-            y[l + 96] = d * (float)scn[is + 6] * (float)q4;
-        }
+    for (int e = 0; e < 256; ++e) {
+        const int h = e >> 7, s = (e >> 5) & 3, l = e & 31;
+        const uint8_t lo_byte = ql[(h << 6) + l + ((s & 1) << 5)];
+        const int lo = (s < 2) ? (lo_byte & 0x0F) : (lo_byte >> 4);
+        const int hi = (qh[(h << 5) + l] >> (2 * s)) & 3;
+        const int q = (lo | (hi << 4)) - 32;
+        out[e] = d * (float)sc[(h << 3) + (l >> 4) + 2 * s] * (float)q;
     }
 }
 
@@ -300,7 +324,65 @@ inline void dequant_mxfp4_blk(const uint8_t* b, float* out) noexcept {
         out[j + 16] = sc * kLut[v >> 4];
     }
 }
+// Q2_K, 84 B / 256 elements: 16 scale bytes (low nibble scale, high nibble min; one per 16 elements), qs[64] of 2-bit values, d, dmin (fp16).
+// Element e: half h = e/128, plane s = (e%128)/32, lane l = e%32 -> 2 bits at shift 2s of qs[32h + l].
+inline void dequant_q2_k_block(const uint8_t* p, float* out) noexcept {
+    const uint8_t* sc = p;
+    const uint8_t* qs = p + 16;
+    const float d = fp16_to_f32(rd_u16(p + 80));
+    const float dmin = fp16_to_f32(rd_u16(p + 82));
+    for (int e = 0; e < 256; ++e) {
+        const int h = e >> 7, s = (e >> 5) & 3, l = e & 31;
+        const uint32_t q = (qs[(h << 5) + l] >> (2 * s)) & 3u;
+        const uint8_t sm = sc[e >> 4];
+        out[e] = (d * (float)(sm & 15u)) * (float)q - (dmin * (float)(sm >> 4));
+    }
+}
+// Q4_0, 18 B / 32 elements: d (fp16) then 16 bytes; element i < 16 is the low nibble of byte i, element i >= 16 the high nibble of byte i-16; value (n-8)*d.
+inline void dequant_q4_0_block(const uint8_t* p, float* out) noexcept {
+    const float d = fp16_to_f32(rd_u16(p));
+    const uint8_t* qs = p + 2;
+    for (int i = 0; i < 32; ++i) {
+        const int n = (i < 16) ? (qs[i] & 15) : (qs[i - 16] >> 4);
+        out[i] = d * (float)(n - 8);
+    }
+}
 
+// Q4_1, 20 B / 32 elements: d, m (fp16) then 16 nibble bytes laid out as Q4_0; value n*d + m.
+inline void dequant_q4_1_block(const uint8_t* p, float* out) noexcept {
+    const float d = fp16_to_f32(rd_u16(p));
+    const float m = fp16_to_f32(rd_u16(p + 2));
+    const uint8_t* qs = p + 4;
+    for (int i = 0; i < 32; ++i) {
+        const int n = (i < 16) ? (qs[i] & 15) : (qs[i - 16] >> 4);
+        out[i] = d * (float)n + m;
+    }
+}
+
+// Q5_0, 22 B / 32 elements: d (fp16), qh (32 bits, bit i = 5th bit of element i), 16 nibble bytes laid out as Q4_0; value (n | bit<<4) - 16, times d.
+inline void dequant_q5_0_block(const uint8_t* p, float* out) noexcept {
+    const float d = fp16_to_f32(rd_u16(p));
+    const uint32_t qh = rd_u32(p + 2);
+    const uint8_t* qs = p + 6;
+    for (int i = 0; i < 32; ++i) {
+        const int n = (i < 16) ? (qs[i] & 15) : (qs[i - 16] >> 4);
+        const int x = (n | (int)(((qh >> i) & 1u) << 4)) - 16;
+        out[i] = d * (float)x;
+    }
+}
+
+// Q5_1, 24 B / 32 elements: d, m (fp16), qh (32 bits), 16 nibble bytes; value (n | bit<<4)*d + m.
+inline void dequant_q5_1_block(const uint8_t* p, float* out) noexcept {
+    const float d = fp16_to_f32(rd_u16(p));
+    const float m = fp16_to_f32(rd_u16(p + 2));
+    const uint32_t qh = rd_u32(p + 4);
+    const uint8_t* qs = p + 8;
+    for (int i = 0; i < 32; ++i) {
+        const int n = (i < 16) ? (qs[i] & 15) : (qs[i - 16] >> 4);
+        const int x = n | (int)(((qh >> i) & 1u) << 4);
+        out[i] = d * (float)x + m;
+    }
+}
 inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int64_t K) noexcept {
     switch (qt) {
         case NcQuantType::F32:
@@ -326,6 +408,21 @@ inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int6
             return true;
         case NcQuantType::Q3_K:
             for (int64_t b = 0; b < K / 256; ++b) dequant_q3_k_block(src + b * 110, dst + b * 256);
+            return true;
+        case NcQuantType::Q2_K:
+            for (int64_t b = 0; b < K / 256; ++b) dequant_q2_k_block(src + b * 84, dst + b * 256);
+            return true;
+        case NcQuantType::Q4_0:
+            for (int64_t b = 0; b < K / 32; ++b) dequant_q4_0_block(src + b * 18, dst + b * 32);
+            return true;
+        case NcQuantType::Q4_1:
+            for (int64_t b = 0; b < K / 32; ++b) dequant_q4_1_block(src + b * 20, dst + b * 32);
+            return true;
+        case NcQuantType::Q5_0:
+            for (int64_t b = 0; b < K / 32; ++b) dequant_q5_0_block(src + b * 22, dst + b * 32);
+            return true;
+        case NcQuantType::Q5_1:
+            for (int64_t b = 0; b < K / 32; ++b) dequant_q5_1_block(src + b * 24, dst + b * 32);
             return true;
         case NcQuantType::MXFP4_BLK:
             for (int64_t b = 0; b < K / 32; ++b) dequant_mxfp4_blk(src + b * 17, dst + b * 32);
@@ -361,7 +458,7 @@ inline void convert_mxfp4_blk_to_ocp(const uint8_t* src, uint8_t* dst_packed, ui
 
 }  // namespace nc_dq
 
-// ---- Clean-room Multi-Shard GGUF v2/v3 Reader ----
+// ---- Multi-Shard GGUF v2/v3 Reader ----
 struct GgufMetaVal {
     uint32_t type = 0;      // 0..12
     uint32_t elem_type = 0; // when type == 9 (array)
@@ -418,6 +515,7 @@ public:
 #endif
         fds_.clear();
         shard_paths_.clear();
+        shard_sizes_.clear();
         meta_.clear();
         tensors_.clear();
     }
@@ -485,7 +583,7 @@ public:
                     no = no * 10 + (a - '0');
                     n  = n  * 10 + (b - '0');
                 }
-                if (digits_ok && n >= 1 && no >= 1 && no <= n) {
+                if (digits_ok && n >= 1 && n <= 1024 && no >= 1 && no <= n) {
                     is_split = true;
                     n_shards = n;
                 }
@@ -508,6 +606,7 @@ public:
         }
 
         shard_paths_ = std::move(shards);
+        shard_sizes_.assign(shard_paths_.size(), 0);
         fds_.assign(shard_paths_.size(), -1);
         for (size_t si = 0; si < shard_paths_.size(); ++si) {
             if (!parse_shard((int)si, shard_paths_[si], err)) {
@@ -544,9 +643,12 @@ public:
         auto it = tensors_.find(name);
         if (it == tensors_.end()) { err = "missing GGUF tensor: " + name; return false; }
         const auto& ti = it->second;
-        if (byte_off + nbytes > ti.nbytes) {
-            err = "GGUF read_slice out of bounds for " + name + " (" +
-                  std::to_string(byte_off + nbytes) + " > " + std::to_string(ti.nbytes) + ")";
+        if (byte_off > ti.nbytes || (uint64_t)nbytes > ti.nbytes - byte_off) {
+            err = "GGUF read_slice out of bounds for " + name;
+            return false;
+        }
+        if (ti.file_offset > UINT64_MAX - byte_off) {
+            err = "GGUF read_slice offset overflow for " + name;
             return false;
         }
         return read_raw(ti.shard_idx, ti.file_offset + byte_off, dst, nbytes, err);
@@ -569,9 +671,17 @@ public:
         if (it == tensors_.end()) { err = "missing GGUF tensor: " + name; return false; }
         const auto& ti = it->second;
         int64_t total = 1;
-        for (int64_t d : ti.dims) total *= d;
+        for (int64_t d : ti.dims) {
+            if (d <= 0 || total > INT64_MAX / d) { err = "GGUF tensor dims overflow for " + name; return false; }
+            total *= d;
+        }
+        if ((uint64_t)total > (1ULL << 32) || (uint64_t)total > SIZE_MAX / sizeof(float)) {
+            err = "GGUF tensor too large for f32 load: " + name;
+            return false;
+        }
         out.resize((size_t)total);
         if (ti.qtype == NcQuantType::F32) {
+            if ((uint64_t)total * 4ULL != ti.nbytes) { err = "GGUF F32 size mismatch for " + name; return false; }
             return read_raw(ti.shard_idx, ti.file_offset, out.data(), (size_t)total * 4, err);
         }
         std::vector<uint8_t> raw((size_t)ti.nbytes);
@@ -590,7 +700,16 @@ public:
     }
 
 private:
+    static constexpr uint64_t kMaxTensors    = 1ULL << 20;
+    static constexpr uint64_t kMaxKv         = 1ULL << 20;
+    static constexpr uint64_t kMaxArrayElems = 16ULL * 1024ULL * 1024ULL;
+    static constexpr uint64_t kMaxStrBytes   = 1ULL << 26;
+    static constexpr uint64_t kMaxAlignment  = 1ULL << 24;
+    static constexpr uint64_t kMaxDim        = 1ULL << 40;
+    static constexpr int      kMaxArrayDepth = 8;
+
     std::vector<std::string> shard_paths_;
+    std::vector<uint64_t> shard_sizes_;
     std::vector<int> fds_;
     std::unordered_map<std::string, GgufMetaVal> meta_;
     std::unordered_map<std::string, GgufTensorInfo> tensors_;
@@ -598,6 +717,11 @@ private:
     bool read_raw(int shard_idx, uint64_t offset, void* dst, size_t nbytes, std::string& err) const {
         if (shard_idx < 0 || shard_idx >= (int)shard_paths_.size()) {
             err = "invalid GGUF shard index";
+            return false;
+        }
+        const uint64_t fsz = shard_sizes_[(size_t)shard_idx];
+        if (offset > fsz || (uint64_t)nbytes > fsz - offset) {
+            err = "GGUF read out of file bounds on shard " + shard_paths_[(size_t)shard_idx];
             return false;
         }
 #ifndef _WIN32
@@ -631,7 +755,7 @@ private:
     static bool rd_str(std::ifstream& ifs, std::string& out) {
         uint64_t n = 0;
         if (!rd_pod(ifs, n)) return false;
-        if (n > (1ULL << 28)) return false;
+        if (n > kMaxStrBytes) return false;
         out.resize((size_t)n);
         if (n > 0 && !ifs.read(out.data(), (std::streamsize)n)) return false;
         return true;
@@ -656,12 +780,14 @@ private:
         }
     }
 
-    static bool read_meta_val(std::ifstream& ifs, uint32_t vt, GgufMetaVal& out, bool keep_large_arrays) {
+    static bool read_meta_val(std::ifstream& ifs, uint32_t vt, GgufMetaVal& out, bool keep_large_arrays, int depth = 0) {
+        if (depth > kMaxArrayDepth) return false;
         out.type = vt;
         if (vt != 9) return skip_or_read_scalar(ifs, vt, out, true);
         uint32_t et = 0;
         uint64_t cnt = 0;
         if (!rd_pod(ifs, et) || !rd_pod(ifs, cnt)) return false;
+        if (cnt > kMaxArrayElems) return false;
         out.elem_type = et;
         const bool keep = keep_large_arrays || cnt <= 4096;
         if (et == 8) {
@@ -683,10 +809,10 @@ private:
             return true;
         }
         if (et == 9) {
-            // nested arrays (rare)
+            if (depth >= kMaxArrayDepth) return false;
             for (uint64_t i = 0; i < cnt; ++i) {
                 GgufMetaVal sub;
-                if (!read_meta_val(ifs, 9, sub, false)) return false;
+                if (!read_meta_val(ifs, 9, sub, false, depth + 1)) return false;
             }
             return true;
         }
@@ -700,6 +826,11 @@ private:
     }
 
     bool parse_shard(int shard_idx, const std::string& path, std::string& err) {
+        std::error_code ec;
+        const uint64_t file_size = (uint64_t)std::filesystem::file_size(path, ec);
+        if (ec) { err = "cannot stat GGUF file: " + path; return false; }
+        shard_sizes_[(size_t)shard_idx] = file_size;
+
         std::ifstream ifs(path, std::ios::binary);
         if (!ifs) { err = "cannot open GGUF file: " + path; return false; }
 
@@ -718,6 +849,10 @@ private:
             err = "truncated GGUF header in " + path;
             return false;
         }
+        if (n_tensors > kMaxTensors || n_kv > kMaxKv) {
+            err = "GGUF header counts exceed safety caps in " + path;
+            return false;
+        }
 
         uint64_t alignment = 32;
         for (uint64_t i = 0; i < n_kv; ++i) {
@@ -728,15 +863,20 @@ private:
                 return false;
             }
             // Keep tokenizer tokens & types in full; skip huge tokenizer.ggml.merges array (532K strings) since Tekken uses vocab rank order!
-            const bool keep_large = (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.token_type");
+            static const char* const kTokKey = "tokenizer.ggml.tokens";
+            static const char* const kTypKey = "tokenizer.ggml.token_type";
+            const bool keep_large = (std::strcmp(key.c_str(), kTokKey) == 0 || std::strcmp(key.c_str(), kTypKey) == 0);
             GgufMetaVal val;
-            if (!read_meta_val(ifs, vt, val, keep_large)) {
+            if (!read_meta_val(ifs, vt, val, keep_large, 0)) {
                 err = "failed parsing GGUF KV value for key " + key + " in " + path;
                 return false;
             }
             if (key == "general.alignment") {
-                uint64_t a = (uint64_t)val.as_i64(32);
-                if (a >= 1 && (a & (a - 1)) == 0) alignment = a;
+                const int64_t a_raw = val.as_i64(32);
+                if (a_raw >= 1 && (uint64_t)a_raw <= kMaxAlignment) {
+                    const uint64_t a = (uint64_t)a_raw;
+                    if ((a & (a - 1)) == 0) alignment = a;
+                }
             }
             if (shard_idx == 0 || meta_.find(key) == meta_.end()) {
                 meta_[std::move(key)] = std::move(val);
@@ -762,6 +902,10 @@ private:
             for (uint32_t k = 0; k < nd; ++k) {
                 uint64_t dim = 0;
                 if (!rd_pod(ifs, dim)) { err = "truncated GGUF tensor dims in " + path; return false; }
+                if (dim == 0 || dim > kMaxDim) {
+                    err = "invalid GGUF tensor dim for " + d.name + " in " + path;
+                    return false;
+                }
                 d.info.dims[k] = (int64_t)dim;
             }
             if (!rd_pod(ifs, d.info.gguf_type) || !rd_pod(ifs, d.rel_off)) {
@@ -773,17 +917,45 @@ private:
 
             int64_t K = nd >= 1 ? d.info.dims[0] : 1;
             int64_t rows = 1;
-            for (uint32_t k = 1; k < nd; ++k) rows *= d.info.dims[k];
+            for (uint32_t k = 1; k < nd; ++k) {
+                if (rows > INT64_MAX / d.info.dims[k]) {
+                    err = "GGUF tensor row count overflow for " + d.name + " in " + path;
+                    return false;
+                }
+                rows *= d.info.dims[k];
+            }
             size_t rb = nc_qtype_row_bytes(d.info.qtype, K);
+            if (rb > 0 && (uint64_t)rows > UINT64_MAX / (uint64_t)rb) {
+                err = "GGUF tensor byte size overflow for " + d.name + " in " + path;
+                return false;
+            }
             d.info.nbytes = (uint64_t)rows * (uint64_t)rb;
             descs.push_back(std::move(d));
         }
 
-        uint64_t hdr_end = (uint64_t)ifs.tellg();
-        uint64_t data_base = ((hdr_end + alignment - 1) / alignment) * alignment;
+        const std::streamoff pos = ifs.tellg();
+        if (pos < 0) { err = "failed reading GGUF header end offset in " + path; return false; }
+        const uint64_t hdr_end = (uint64_t)pos;
+        if (hdr_end > UINT64_MAX - (alignment - 1)) {
+            err = "GGUF alignment overflow in " + path;
+            return false;
+        }
+        const uint64_t data_base = ((hdr_end + alignment - 1) / alignment) * alignment;
+        if (data_base > file_size) {
+            err = "GGUF data_base exceeds file size in " + path;
+            return false;
+        }
 
         for (auto& d : descs) {
+            if (d.rel_off > file_size - data_base) {
+                err = "GGUF tensor offset out of file bounds for " + d.name + " in " + path;
+                return false;
+            }
             d.info.file_offset = data_base + d.rel_off;
+            if (d.info.nbytes > file_size - d.info.file_offset) {
+                err = "GGUF tensor payload exceeds file size for " + d.name + " in " + path;
+                return false;
+            }
             tensors_[std::move(d.name)] = std::move(d.info);
         }
         return true;

@@ -5,7 +5,9 @@
 #include "strata/quant/sk_codecs.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -55,8 +57,16 @@ struct CpuExpertTask {
 const char* active_mxfp4_cpu_isa() noexcept;
 bool nc_cpu_has_avx2() noexcept;
 
+// Logical CPUs this process may run on: its affinity mask on Linux (a container cpuset, taskset, numactl),
+// std::thread::hardware_concurrency() elsewhere. Always >= 1.
+int nc_usable_cpu_count();
+// Default CpuMxfp4Pool size when --cpu-threads is not given. The pool's workers spin while they wait for work,
+// so this must not oversubscribe the CPUs counted by nc_usable_cpu_count(). Always >= 1.
+int nc_auto_cpu_threads();
+
 // Runtime-dispatched K-quant CPU activation quantizer & dot products (used by CpuMxfp4Pool & unit tests)
 void nc_quant_f32_to_q8_1_cpu(const float* x, NcCpuActQ8_1* out, int K) noexcept;
+void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept;
 float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept;
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
@@ -98,6 +108,9 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
     std::atomic<int> done_count_{0};
+    std::atomic<int> sleeping_workers_{0};
+    std::mutex worker_mu_;
+    std::condition_variable worker_cv_;
 
     const CpuExpertGroup* cur_groups_ = nullptr;
     int cur_n_groups_ = 0;
@@ -125,6 +138,9 @@ private:
     std::thread async_thread_;
     std::atomic<uint64_t> async_epoch_{0};
     std::atomic<bool> async_done_{true};
+    std::atomic<int> async_sleeping_{0};
+    std::mutex async_mu_;
+    std::condition_variable async_cv_;
     const CpuExpertGroup* async_groups_ = nullptr;
     int async_n_groups_ = 0;
     const float* async_latent_all_ = nullptr;
@@ -160,6 +176,7 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
                                     int cnt, int K, float* out_m) noexcept;
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
+void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept;
 #endif
 
 }  // namespace strata::nemochonk

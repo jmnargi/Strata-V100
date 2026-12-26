@@ -1,5 +1,5 @@
-// engine/src/nemochonk/nc_kquant_kernels.cu - Clean-room roofline CUDA DP4A K-quant (Q4_K/Q6_K/Q5_K/Q3_K/Q8_0/F16/F32)
-// dense GEMV, prefill dequant, and MoE batched/grouped kernels for Mistral 5 NemoChonk (sm_70..sm_120, 0 register spills).
+// engine/src/nemochonk/nc_kquant_kernels.cu - Roofline CUDA DP4A K-quant (Q4_K/Q6_K/Q5_K/Q3_K/Q8_0/F16/F32)
+// dense GEMV, prefill dequant, and MoE batched/grouped kernels for Mistral 5 NemoChonk (sm_75..sm_120, 0 register spills).
 #include "nc_kernels.cuh"
 #include "strata/kernels/dp4a.hpp"
 
@@ -129,8 +129,22 @@ __device__ __forceinline__ T kq_ld_act(const T* p) {
     else return __ldg(p);
 }
 
+template <bool Stream>
+__device__ __forceinline__ uint4 kq_ld_w_u4(const uint4* src) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    if constexpr (Stream) {
+        uint4 z;
+        asm("ld.global.cs.v4.u32 {%0,%1,%2,%3},[%4];"
+            : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w)
+            : "l"(src));
+        return z;
+    }
+#endif
+    return __ldg(src);
+}
+
 // 2. Core Warp Row-Dot Primitives (Q4_K, Q6_K, Q5_K, Q3_K, Q8_0)
-//    All guaranteed 0 register spills across sm_70..sm_120!
+//    All guaranteed 0 register spills across sm_75..sm_120!
 // ============================================================================
 
 // Q4_K (144 B / 256w, 16-byte aligned superblocks): 4 superblocks/warp-iter, LDG.E.128!
@@ -153,7 +167,7 @@ __device__ __forceinline__ void warp_dot_q4k(const uint8_t* const (&wr)[R], int 
             for (int r = 0; r < R; ++r) {
                 const uint8_t* p = wr[r] + (size_t)144 * sb;
                 const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(p));
-                qv[r] = __ldg(reinterpret_cast<const uint4*>(p + 16 + 32 * g + 16 * hf));
+                qv[r] = kq_ld_w_u4<!Smem>(reinterpret_cast<const uint4*>(p + 16 + 32 * g + 16 * hf));
                 const uint32_t a0 = hdr.y >> sh, a1 = hdr.z >> sh, a2 = hdr.w >> sh;
                 const float d    = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu)));
                 const float dmin = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16)));
@@ -421,25 +435,294 @@ __device__ __forceinline__ void warp_dot_q8_0(const uint8_t* const (&wr)[R], int
         }
     }
 }
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_q2k(const uint8_t* const (&wr)[R], int nsb,
+                                             const uint8_t* xb, size_t cs, int K, size_t dsz,
+                                             int nc, int lane, float (&acc)[R][NC]) {
+    const int ib32 = lane >> 2;
+    const int l    = lane & 3;
+    const int n    = ib32 >> 2;
+    const int shift = (ib32 & 3) * 2;
+    const int hf   = l >> 1;
+    const int sub8 = l & 1;
+    const int q_off = (ib32 << 5) + (l << 3);
+
+    for (int sb = 0; sb < nsb; ++sb) {
+        const size_t base = (size_t)sb * 84u;
+        const size_t a_off = (size_t)(sb << 8) + (size_t)q_off;
+        const size_t d_off = (size_t)K + (size_t)((sb << 3) + ib32) * 4u;
+
+        int w_lo[R], w_hi[R], sc4[R], m4[R];
+        float d[R], dmin[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            d[r]    = ld_f16_f32(wr[r] + base + 80u);
+            dmin[r] = ld_f16_f32(wr[r] + base + 82u);
+            const uint8_t scb = __ldg(wr[r] + base + (size_t)(2 * ib32 + hf));
+            sc4[r] = (int)(scb & 0xFu);
+            m4[r]  = (int)(scb >> 4);
+            const uint8_t* qp = wr[r] + base + 16u + (size_t)(32 * n + hf * 16 + sub8 * 8);
+            int wl = 0, wh = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                wl |= (int)((__ldg(qp + k)     >> shift) & 3u) << (8 * k);
+                wh |= (int)((__ldg(qp + 4 + k) >> shift) & 3u) << (8 * k);
+            }
+            w_lo[r] = wl;
+            w_hi[r] = wh;
+        }
+
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const uint8_t* xj = xb + (size_t)j * cs;
+                const int a_lo = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off));
+                const int a_hi = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off + 4u));
+                const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xj + d_off));
+                int sa = STRATA_DP4A(0x01010101, a_lo, 0);
+                sa = STRATA_DP4A(0x01010101, a_hi, sa);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w_lo[r], a_lo, 0);
+                    isum = STRATA_DP4A(w_hi[r], a_hi, isum);
+                    const float term = d[r] * (float)(sc4[r] * isum) - dmin[r] * (float)(m4[r] * sa);
+                    acc[r][j] = fmaf(da, term, acc[r][j]);
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_q4_0(const uint8_t* const (&wr)[R], int nb,
+                                              const uint8_t* xb, size_t cs, int K, size_t dsz,
+                                              int nc, int lane, float (&acc)[R][NC]) {
+    const int l = lane & 3;
+    const int hi_nib = l >> 1;
+    const int sub8 = l & 1;
+    const int q_off = (hi_nib << 4) + (sub8 << 3);
+    for (int b = (lane >> 2); b < nb; b += 8) {
+        const size_t base = (size_t)b * 18u;
+        const size_t a_off = (size_t)(b << 5) + (size_t)q_off;
+        const size_t d_off = (size_t)K + (size_t)b * 4u;
+
+        int w_lo[R], w_hi[R];
+        float d[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            d[r] = ld_f16_f32(wr[r] + base);
+            const uint8_t* qp = wr[r] + base + 2u + (size_t)(sub8 * 8);
+            int wl = 0, wh = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t b0 = __ldg(qp + k), b1 = __ldg(qp + 4 + k);
+                const int v0 = (int)(hi_nib ? (b0 >> 4) : (b0 & 15u)) - 8;
+                const int v1 = (int)(hi_nib ? (b1 >> 4) : (b1 & 15u)) - 8;
+                wl |= (v0 & 0xFF) << (8 * k);
+                wh |= (v1 & 0xFF) << (8 * k);
+            }
+            w_lo[r] = wl; w_hi[r] = wh;
+        }
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const uint8_t* xj = xb + (size_t)j * cs;
+                const int a_lo = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off));
+                const int a_hi = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off + 4u));
+                const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xj + d_off));
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w_lo[r], a_lo, 0);
+                    isum = STRATA_DP4A(w_hi[r], a_hi, isum);
+                    acc[r][j] = fmaf((float)isum, d[r] * da, acc[r][j]);
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_q4_1(const uint8_t* const (&wr)[R], int nb,
+                                              const uint8_t* xb, size_t cs, int K, size_t dsz,
+                                              int nc, int lane, float (&acc)[R][NC]) {
+    const int l = lane & 3;
+    const int hi_nib = l >> 1;
+    const int sub8 = l & 1;
+    const int q_off = (hi_nib << 4) + (sub8 << 3);
+    for (int b = (lane >> 2); b < nb; b += 8) {
+        const size_t base = (size_t)b * 20u;
+        const size_t a_off = (size_t)(b << 5) + (size_t)q_off;
+        const size_t d_off = (size_t)K + (size_t)b * 4u;
+
+        int w_lo[R], w_hi[R];
+        float d[R], mn[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            d[r]  = ld_f16_f32(wr[r] + base);
+            mn[r] = ld_f16_f32(wr[r] + base + 2u);
+            const uint8_t* qp = wr[r] + base + 4u + (size_t)(sub8 * 8);
+            int wl = 0, wh = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t b0 = __ldg(qp + k), b1 = __ldg(qp + 4 + k);
+                const int v0 = (int)(hi_nib ? (b0 >> 4) : (b0 & 15u));
+                const int v1 = (int)(hi_nib ? (b1 >> 4) : (b1 & 15u));
+                wl |= v0 << (8 * k);
+                wh |= v1 << (8 * k);
+            }
+            w_lo[r] = wl; w_hi[r] = wh;
+        }
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const uint8_t* xj = xb + (size_t)j * cs;
+                const int a_lo = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off));
+                const int a_hi = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off + 4u));
+                const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xj + d_off));
+                int sa = STRATA_DP4A(0x01010101, a_lo, 0);
+                sa = STRATA_DP4A(0x01010101, a_hi, sa);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w_lo[r], a_lo, 0);
+                    isum = STRATA_DP4A(w_hi[r], a_hi, isum);
+                    acc[r][j] = fmaf(da, d[r] * (float)isum + mn[r] * (float)sa, acc[r][j]);
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_q5_0(const uint8_t* const (&wr)[R], int nb,
+                                              const uint8_t* xb, size_t cs, int K, size_t dsz,
+                                              int nc, int lane, float (&acc)[R][NC]) {
+    const int l = lane & 3;
+    const int hi_nib = l >> 1;
+    const int sub8 = l & 1;
+    const int q_off = (hi_nib << 4) + (sub8 << 3);
+    for (int b = (lane >> 2); b < nb; b += 8) {
+        const size_t base = (size_t)b * 22u;
+        const size_t a_off = (size_t)(b << 5) + (size_t)q_off;
+        const size_t d_off = (size_t)K + (size_t)b * 4u;
+
+        int w_lo[R], w_hi[R];
+        float d[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            d[r] = ld_f16_f32(wr[r] + base);
+            const uint32_t qh = ld_u32_a2(wr[r] + base + 2u);
+            const uint8_t* qp = wr[r] + base + 6u + (size_t)(sub8 * 8);
+            int wl = 0, wh = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int j0 = sub8 * 8 + k, j1 = j0 + 4;
+                const uint8_t b0 = __ldg(qp + k), b1 = __ldg(qp + 4 + k);
+                const int q0 = hi_nib ? ((b0 >> 4) | ((qh >> (j0 + 12)) & 0x10u)) : ((b0 & 15u) | (((qh >> j0) << 4) & 0x10u));
+                const int q1 = hi_nib ? ((b1 >> 4) | ((qh >> (j1 + 12)) & 0x10u)) : ((b1 & 15u) | (((qh >> j1) << 4) & 0x10u));
+                wl |= ((q0 - 16) & 0xFF) << (8 * k);
+                wh |= ((q1 - 16) & 0xFF) << (8 * k);
+            }
+            w_lo[r] = wl; w_hi[r] = wh;
+        }
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const uint8_t* xj = xb + (size_t)j * cs;
+                const int a_lo = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off));
+                const int a_hi = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off + 4u));
+                const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xj + d_off));
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w_lo[r], a_lo, 0);
+                    isum = STRATA_DP4A(w_hi[r], a_hi, isum);
+                    acc[r][j] = fmaf((float)isum, d[r] * da, acc[r][j]);
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_q5_1(const uint8_t* const (&wr)[R], int nb,
+                                              const uint8_t* xb, size_t cs, int K, size_t dsz,
+                                              int nc, int lane, float (&acc)[R][NC]) {
+    const int l = lane & 3;
+    const int hi_nib = l >> 1;
+    const int sub8 = l & 1;
+    const int q_off = (hi_nib << 4) + (sub8 << 3);
+    for (int b = (lane >> 2); b < nb; b += 8) {
+        const size_t base = (size_t)b * 24u;
+        const size_t a_off = (size_t)(b << 5) + (size_t)q_off;
+        const size_t d_off = (size_t)K + (size_t)b * 4u;
+
+        int w_lo[R], w_hi[R];
+        float d[R], mn[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            d[r]  = ld_f16_f32(wr[r] + base);
+            mn[r] = ld_f16_f32(wr[r] + base + 2u);
+            const uint32_t qh = ld_u32_a2(wr[r] + base + 4u);
+            const uint8_t* qp = wr[r] + base + 8u + (size_t)(sub8 * 8);
+            int wl = 0, wh = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int j0 = sub8 * 8 + k, j1 = j0 + 4;
+                const uint8_t b0 = __ldg(qp + k), b1 = __ldg(qp + 4 + k);
+                const int q0 = hi_nib ? ((b0 >> 4) | ((qh >> (j0 + 12)) & 0x10u)) : ((b0 & 15u) | (((qh >> j0) << 4) & 0x10u));
+                const int q1 = hi_nib ? ((b1 >> 4) | ((qh >> (j1 + 12)) & 0x10u)) : ((b1 & 15u) | (((qh >> j1) << 4) & 0x10u));
+                wl |= q0 << (8 * k);
+                wh |= q1 << (8 * k);
+            }
+            w_lo[r] = wl; w_hi[r] = wh;
+        }
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const uint8_t* xj = xb + (size_t)j * cs;
+                const int a_lo = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off));
+                const int a_hi = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off + 4u));
+                const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xj + d_off));
+                int sa = STRATA_DP4A(0x01010101, a_lo, 0);
+                sa = STRATA_DP4A(0x01010101, a_hi, sa);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w_lo[r], a_lo, 0);
+                    isum = STRATA_DP4A(w_hi[r], a_hi, isum);
+                    acc[r][j] = fmaf(da, d[r] * (float)isum + mn[r] * (float)sa, acc[r][j]);
+                }
+            }
+        }
+    }
+}
 
 template <NcQuantType QT, int NC, int R, bool Smem = false>
 __device__ __forceinline__ void warp_dot_dispatch(const uint8_t* const (&wr)[R], int K, size_t dsz,
                                                   const uint8_t* xb, size_t cs, int nc, int lane,
                                                   float (&acc)[R][NC]) {
-    if constexpr (QT == NcQuantType::Q4_K)      warp_dot_q4k<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
-    else if constexpr (QT == NcQuantType::Q6_K) warp_dot_q6k<NC, R, Smem>(wr, K >> 8, xb, cs, K, nc, lane, acc);
-    else if constexpr (QT == NcQuantType::Q5_K) warp_dot_q5k<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
-    else if constexpr (QT == NcQuantType::Q3_K) warp_dot_q3k<NC, R, Smem>(wr, K >> 8, xb, cs, K, nc, lane, acc);
-    else                                        warp_dot_q8_0<NC, R, Smem>(wr, K >> 5, xb, cs, K, nc, lane, acc);
+    if constexpr (QT == NcQuantType::Q4_K)         warp_dot_q4k<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::Q6_K)    warp_dot_q6k<NC, R, Smem>(wr, K >> 8, xb, cs, K, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::Q5_K)    warp_dot_q5k<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::Q3_K)    warp_dot_q3k<NC, R, Smem>(wr, K >> 8, xb, cs, K, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::Q2_K)    warp_dot_q2k<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::Q4_0)    warp_dot_q4_0<NC, R, Smem>(wr, K >> 5, xb, cs, K, dsz, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::Q4_1)    warp_dot_q4_1<NC, R, Smem>(wr, K >> 5, xb, cs, K, dsz, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::Q5_0)    warp_dot_q5_0<NC, R, Smem>(wr, K >> 5, xb, cs, K, dsz, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::Q5_1)    warp_dot_q5_1<NC, R, Smem>(wr, K >> 5, xb, cs, K, dsz, nc, lane, acc);
+    else                                           warp_dot_q8_0<NC, R, Smem>(wr, K >> 5, xb, cs, K, nc, lane, acc);
 }
 
 template <NcQuantType QT>
 __host__ __device__ constexpr size_t kq_row_bytes_ct(int K) {
-    if constexpr (QT == NcQuantType::Q4_K)      return (size_t)(K >> 8) * 144u;
-    else if constexpr (QT == NcQuantType::Q6_K) return (size_t)(K >> 8) * 210u;
-    else if constexpr (QT == NcQuantType::Q5_K) return (size_t)(K >> 8) * 176u;
-    else if constexpr (QT == NcQuantType::Q3_K) return (size_t)(K >> 8) * 110u;
-    else                                        return (size_t)(K >> 5) * 34u;
+    if constexpr (QT == NcQuantType::Q4_K)         return (size_t)(K >> 8) * 144u;
+    else if constexpr (QT == NcQuantType::Q6_K)    return (size_t)(K >> 8) * 210u;
+    else if constexpr (QT == NcQuantType::Q5_K)    return (size_t)(K >> 8) * 176u;
+    else if constexpr (QT == NcQuantType::Q3_K)    return (size_t)(K >> 8) * 110u;
+    else if constexpr (QT == NcQuantType::Q2_K)    return (size_t)(K >> 8) * 84u;
+    else if constexpr (QT == NcQuantType::Q4_0)    return (size_t)(K >> 5) * 18u;
+    else if constexpr (QT == NcQuantType::Q4_1)    return (size_t)(K >> 5) * 20u;
+    else if constexpr (QT == NcQuantType::Q5_0)    return (size_t)(K >> 5) * 22u;
+    else if constexpr (QT == NcQuantType::Q5_1)    return (size_t)(K >> 5) * 24u;
+    else                                           return (size_t)(K >> 5) * 34u;
 }
 
 // ============================================================================
@@ -585,12 +868,13 @@ k_f32_gemv_vec(const __nv_bfloat16* __restrict__ A,
 }
 
 // ============================================================================
-// 4. Fast Prefill Dequant Kernels (K-Quant -> BF16 on sm_80+ / FP16 on sm_70 & sm_75)
+// 4. Fast Prefill Dequant Kernels (K-Quant -> BF16 on sm_80+ / FP16 on sm_75)
 //    1 warp per superblock (256w) -> 8 outputs/lane, 0 spills, ~700+ GB/s!
 // ============================================================================
 template <typename DstT>
 __device__ __forceinline__ DstT cvt_f32_dst(float v) {
     if constexpr (std::is_same<DstT, __nv_bfloat16>::value) return kq_f32_to_bf16(v);
+    else if constexpr (std::is_same<DstT, float>::value) return v;
     else return __float2half(v);
 }
 
@@ -741,9 +1025,34 @@ __global__ void k_kq_f16_to_bf16(const __half* __restrict__ in, __nv_bfloat16* _
     if (i < n) out[i] = kq_f32_to_bf16(__half2float(in[i]));
 }
 
+__global__ void k_kq_f16_to_f32(const __half* __restrict__ in, float* __restrict__ out, int64_t n) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __half2float(in[i]);
+}
+
 // ============================================================================
 // 5. Roofline GPU MoE K-Quant Batched (Decode) & Grouped (Prefill) Kernels
 // ============================================================================
+// Full warp (32 lanes), each holding 1 BF16-rounded float -> 1 Q8_1 block (32 elems)
+__device__ __forceinline__ void kq_store_q8_block_32(
+    float y, int blk, int lane, uint8_t* __restrict__ act_img, int K, size_t dsz) {
+    float amax = fabsf(y);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const bool live = (amax >= 1e-30f);
+    const float d  = live ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float id = live ? (127.0f / amax) : 0.0f;
+    const int q = max(-127, min(127, __float2int_rn(y * id)));
+    reinterpret_cast<int8_t*>(act_img)[blk * 32 + lane] = (int8_t)q;
+    int sq = q;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    if (lane == 0) {
+        reinterpret_cast<float*>(act_img + K)[blk] = d;
+        reinterpret_cast<float*>(act_img + K + dsz)[blk] = d * (float)sq;
+    }
+}
+
 template <NcQuantType QT, int R>
 __global__ void __launch_bounds__(128, 4)
 k_kquant_moe_w1_batched(const uint8_t* __restrict__ latent_act_img,
@@ -782,6 +1091,52 @@ k_kquant_moe_w1_batched(const uint8_t* __restrict__ latent_act_img,
         if (lane == 0 && (row0 + r) < I) {
             inter_out[(int64_t)task * I + row0 + r] = kq_f32_to_bf16(kq_clamped_relu2(s, clamp_scale));
         }
+    }
+}
+
+// Fused W1 + clamped ReLU^2 + Q8_1 quantization (8 warps x 4 rows = 32 rows = 1 Q8_1 block, zero BF16 round-trip)
+template <NcQuantType QT>
+__global__ void __launch_bounds__(256, 2)
+k_kquant_moe_w1_batched_q8(const uint8_t* __restrict__ latent_act_img,
+                           const uint8_t* const* __restrict__ w1_ptrs,
+                           const int32_t* __restrict__ tok_idx,
+                           uint8_t* __restrict__ inter_act_img,
+                           int n_tasks, int L, int I,
+                           size_t l_cs, size_t l_dsz,
+                           size_t i_cs, size_t i_dsz, float clamp_scale) {
+    const int task    = blockIdx.y;
+    const int warp_id = threadIdx.x >> 5;  // 0..7
+    const int lane    = threadIdx.x & 31;
+    const int row0    = blockIdx.x * 32 + warp_id * 4;
+    if (task >= n_tasks || blockIdx.x * 32 >= I) return;
+
+    __shared__ float s_rel[32];
+
+    const int tok = tok_idx[task];
+    const uint8_t* xc = latent_act_img + (size_t)tok * l_cs;
+    const uint8_t* base = w1_ptrs[task];
+    const size_t rb = kq_row_bytes_ct<QT>(L);
+
+    const uint8_t* wr[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int rr = (row0 + r < I) ? (row0 + r) : (I - 1);
+        wr[r] = base + (size_t)rr * rb;
+    }
+
+    float acc[4][1] = {{0.0f}, {0.0f}, {0.0f}, {0.0f}};
+    warp_dot_dispatch<QT, 1, 4>(wr, L, l_dsz, xc, l_cs, 1, lane, acc);
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float s = kq_warp_sum(acc[r][0]);
+        if (lane == 0 && (row0 + r) < I) {
+            s_rel[warp_id * 4 + r] = kq_bf16_to_f32(kq_f32_to_bf16(kq_clamped_relu2(s, clamp_scale)));
+        }
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        kq_store_q8_block_32(s_rel[lane], blockIdx.x, lane, inter_act_img + (size_t)task * i_cs, I, i_dsz);
     }
 }
 
@@ -847,11 +1202,14 @@ k_gather_act_img(const uint8_t* __restrict__ src_img,
 
 template <NcQuantType QT>
 __global__ void __launch_bounds__(256, 2)
-k_kquant_moe_w1_grouped(const uint8_t* __restrict__ grouped_latent_img,
+k_kquant_moe_w1_grouped(const uint8_t* __restrict__ latent_img,
                         const GpuExpertGroup* __restrict__ groups,
+                        const int32_t* __restrict__ group_tok_ids,
                         int n_groups,
                         __nv_bfloat16* __restrict__ inter_out,
-                        int L, int I, size_t col_bytes, size_t dsz, float clamp_scale) {
+                        uint8_t* __restrict__ inter_act_img,
+                        int L, int I, size_t col_bytes, size_t dsz,
+                        size_t i_cs, size_t i_dsz, float clamp_scale) {
     const int g        = blockIdx.y;
     const int warp_id  = threadIdx.x >> 5;  // 0..7 (8 warps)
     const int lane     = threadIdx.x & 31;
@@ -860,23 +1218,41 @@ k_kquant_moe_w1_grouped(const uint8_t* __restrict__ grouped_latent_img,
 
     const GpuExpertGroup grp = groups[g];
     const size_t rb = kq_row_bytes_ct<QT>(L);
+    const bool fuse_q8 = (inter_act_img != nullptr) && ((I & 31) == 0);
 
     // 8 KiB shared activation cache: holds 8*960B (Nano L=768) or 4*1920B (Flash L=1536) in ONE cooperative load!
     __shared__ uint4 s_xb_u4[512];
+    __shared__ float s_rel[8][32];
     uint8_t* s_xb = reinterpret_cast<uint8_t*>(s_xb_u4);
 
     for (int off = 0; off < grp.count; off += 8) {
         const int nc = (grp.count - off < 8) ? (grp.count - off) : 8;
-        const uint8_t* xb_g = grouped_latent_img + (size_t)(grp.tok_offset + off) * col_bytes;
         const size_t tot_bytes = (size_t)nc * col_bytes;
         const bool use_smem = (tot_bytes <= 8192u) && ((col_bytes & 15u) == 0u);
+        const uint8_t* xb_g = nullptr;
         if (use_smem) {
-            const int n_u4 = (int)(tot_bytes >> 4);
-            const uint4* src_u4 = reinterpret_cast<const uint4*>(xb_g);
-            for (int idx = threadIdx.x; idx < n_u4; idx += 256) {
-                s_xb_u4[idx] = __ldg(src_u4 + idx);
+            if (group_tok_ids != nullptr) {
+                // Direct gather from per-token latent_img straight into shared memory (skips k_gather_act_img!)
+                const int row_u4 = (int)(col_bytes >> 4);
+                const int n_u4 = nc * row_u4;
+                for (int idx = threadIdx.x; idx < n_u4; idx += 256) {
+                    const int j = idx / row_u4;
+                    const int u = idx - j * row_u4;
+                    const int tok = __ldg(group_tok_ids + grp.tok_offset + off + j);
+                    const uint4* src_u4 = reinterpret_cast<const uint4*>(latent_img + (size_t)tok * col_bytes);
+                    s_xb_u4[idx] = __ldg(src_u4 + u);
+                }
+            } else {
+                xb_g = latent_img + (size_t)(grp.tok_offset + off) * col_bytes;
+                const int n_u4 = (int)(tot_bytes >> 4);
+                const uint4* src_u4 = reinterpret_cast<const uint4*>(xb_g);
+                for (int idx = threadIdx.x; idx < n_u4; idx += 256) {
+                    s_xb_u4[idx] = __ldg(src_u4 + idx);
+                }
             }
             __syncthreads();
+        } else {
+            xb_g = latent_img + (size_t)(grp.tok_offset + off) * col_bytes;
         }
 
         #pragma unroll 1
@@ -895,14 +1271,28 @@ k_kquant_moe_w1_grouped(const uint8_t* __restrict__ grouped_latent_img,
                     if (j < nc) {
                         float s = kq_warp_sum(acc[0][j]);
                         if (lane == 0) {
-                            inter_out[(int64_t)(grp.tok_offset + off + j) * I + row] =
-                                kq_f32_to_bf16(kq_clamped_relu2(s, clamp_scale));
+                            __nv_bfloat16 ob = kq_f32_to_bf16(kq_clamped_relu2(s, clamp_scale));
+                            if (fuse_q8) {
+                                s_rel[j][ri * 8 + warp_id] = kq_bf16_to_f32(ob);
+                            } else {
+                                inter_out[(int64_t)(grp.tok_offset + off + j) * I + row] = ob;
+                            }
                         }
                     }
                 }
             }
         }
-        if (use_smem) __syncthreads();
+        if (fuse_q8) {
+            __syncthreads();
+            if (warp_id < nc) {
+                const int task = grp.tok_offset + off + warp_id;
+                kq_store_q8_block_32(s_rel[warp_id][lane], blockIdx.x, lane,
+                                     inter_act_img + (size_t)task * i_cs, I, i_dsz);
+            }
+            __syncthreads();
+        } else if (use_smem) {
+            __syncthreads();
+        }
     }
 }
 
@@ -1046,23 +1436,49 @@ void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
     launch_dequant_t<__half>(qt, src, dst, total_elems, stream);
 }
 
+void nc_dequant_to_f32(NcQuantType qt, const uint8_t* src, float* dst,
+                       int64_t total_elems, cudaStream_t stream) {
+    launch_dequant_t<float>(qt, src, dst, total_elems, stream);
+}
+
 void nc_kquant_linear(cublasHandle_t handle,
                       const __nv_bfloat16* A, const uint8_t* A_act_img,
                       const NcLinearWeight& W, __nv_bfloat16* C, int M,
                       __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
-                      cudaStream_t stream) {
+                      cudaStream_t stream, size_t scratch_elems) {
     const int N = W.N, K = W.K;
     if (W.qtype == NcQuantType::F16) {
-        if (M <= 6) {
-            k_f16_gemv_vec<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(
-                A, reinterpret_cast<const __half*>(W.raw), C, M, N, K);
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const bool fp32_pf = nc_use_fp32_prefill(dev);
+        const size_t need_f16 = fp32_pf
+            ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N))
+            : (size_t)M * ((size_t)K + (size_t)N);
+        if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f16)) {
+            for (int m = 0; m < M; m += 6) {
+                int mc = (M - m < 6) ? (M - m) : 6;
+                k_f16_gemv_vec<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(
+                    A + (int64_t)m * K, reinterpret_cast<const __half*>(W.raw), C + (int64_t)m * N, mc, N, K);
+            }
+            return;
+        }
+        float alpha = 1.0f, beta = 0.0f;
+        cublasSetStream(handle, stream);
+        if (fp32_pf) {
+            float* w_f32 = reinterpret_cast<float*>(deq_scratch);
+            float* a_f32 = w_f32 + (int64_t)N * K;
+            float* c_f32 = a_f32 + (int64_t)M * K;
+            k_kq_f16_to_f32<<<((int64_t)N * K + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const __half*>(W.raw), w_f32, (int64_t)N * K);
+            k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
+            nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         w_f32, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                         c_f32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_kquant_linear f16_to_f32");
+            k_kq_f32_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f32, C, (int64_t)M * N);
             return;
         }
         __half* a_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* c_f16 = a_f16 + (int64_t)M * K;
         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
-        float alpha = 1.0f, beta = 0.0f;
-        cublasSetStream(handle, stream);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
                      c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -1070,9 +1486,13 @@ void nc_kquant_linear(cublasHandle_t handle,
         return;
     }
     if (W.qtype == NcQuantType::F32) {
-        if (M <= 6) {
-            k_f32_gemv_vec<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(
-                A, reinterpret_cast<const float*>(W.raw), C, M, N, K);
+        const size_t need_f32 = (size_t)2 * (size_t)M * ((size_t)K + (size_t)N);
+        if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
+            for (int m = 0; m < M; m += 6) {
+                int mc = (M - m < 6) ? (M - m) : 6;
+                k_f32_gemv_vec<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(
+                    A + (int64_t)m * K, reinterpret_cast<const float*>(W.raw), C + (int64_t)m * N, mc, N, K);
+            }
             return;
         }
         float* a_f32 = reinterpret_cast<float*>(deq_scratch);
@@ -1099,6 +1519,11 @@ void nc_kquant_linear(cublasHandle_t handle,
             case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q2_K:    launch_kquant_gemv_t<NcQuantType::Q2_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q4_0:    launch_kquant_gemv_t<NcQuantType::Q4_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q4_1:    launch_kquant_gemv_t<NcQuantType::Q4_1, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q5_0:    launch_kquant_gemv_t<NcQuantType::Q5_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q5_1:    launch_kquant_gemv_t<NcQuantType::Q5_1, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             default: break;
         }
         return;
@@ -1106,13 +1531,34 @@ void nc_kquant_linear(cublasHandle_t handle,
 
     int dev = 0;
     cudaGetDevice(&dev);
+    const bool has_bf16_tc = nc_device_has_bf16_tc(dev);
+    const bool fp32_pf = nc_use_fp32_prefill(dev);
+    const size_t need = has_bf16_tc
+        ? (size_t)N * (size_t)K
+        : (fp32_pf ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N))
+                   : ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N)));
+    if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
+        std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear scratch undersized (have=%zu need=%zu ptr=%p)\n",
+                     scratch_elems, need, (const void*)deq_scratch);
+        return;
+    }
     float alpha = 1.0f, beta = 0.0f;
     cublasSetStream(handle, stream);
-    if (nc_device_has_bf16_tc(dev)) {
+    if (has_bf16_tc) {
         nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
                      C, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    } else if (fp32_pf) {
+        float* w_f32 = reinterpret_cast<float*>(deq_scratch);
+        float* a_f32 = w_f32 + (int64_t)N * K;
+        float* c_f32 = a_f32 + (int64_t)M * K;
+        nc_dequant_to_f32(W.qtype, W.raw, w_f32, (int64_t)N * K, stream);
+        k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
+        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                     w_f32, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                     c_f32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_kquant_linear f32");
+        k_kq_f32_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f32, C, (int64_t)M * N);
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
@@ -1130,27 +1576,50 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           const __nv_bfloat16* A, const uint8_t* A_act_img,
                           const NcLinearWeight& W, float* C, int M,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, size_t scratch_elems) {
     const int N = W.N, K = W.K;
     if (W.qtype == NcQuantType::F16) {
-        if (M <= 6) {
-            k_f16_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
-                A, reinterpret_cast<const __half*>(W.raw), C, M, N, K);
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const bool fp32_pf = nc_use_fp32_prefill(dev);
+        const size_t need_f16 = fp32_pf
+            ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * (size_t)K)
+            : (size_t)M * (size_t)K;
+        if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f16)) {
+            for (int m = 0; m < M; m += 6) {
+                int mc = (M - m < 6) ? (M - m) : 6;
+                k_f16_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
+                    A + (int64_t)m * K, reinterpret_cast<const __half*>(W.raw), C + (int64_t)m * N, mc, N, K);
+            }
+            return;
+        }
+        float alpha = 1.0f, beta = 0.0f;
+        cublasSetStream(handle, stream);
+        if (fp32_pf) {
+            float* w_f32 = reinterpret_cast<float*>(deq_scratch);
+            float* a_f32 = w_f32 + (int64_t)N * K;
+            k_kq_f16_to_f32<<<((int64_t)N * K + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const __half*>(W.raw), w_f32, (int64_t)N * K);
+            k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
+            nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         w_f32, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                         C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_kquant_linear_f32 f16_to_f32");
             return;
         }
         __half* a_f16 = reinterpret_cast<__half*>(deq_scratch);
         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
-        float alpha = 1.0f, beta = 0.0f;
-        cublasSetStream(handle, stream);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
                      C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
         return;
     }
     if (W.qtype == NcQuantType::F32) {
-        if (M <= 6) {
-            k_f32_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
-                A, reinterpret_cast<const float*>(W.raw), C, M, N, K);
+        const size_t need_f32 = (size_t)2 * (size_t)M * (size_t)K;
+        if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
+            for (int m = 0; m < M; m += 6) {
+                int mc = (M - m < 6) ? (M - m) : 6;
+                k_f32_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
+                    A + (int64_t)m * K, reinterpret_cast<const float*>(W.raw), C + (int64_t)m * N, mc, N, K);
+            }
             return;
         }
         float* a_f32 = reinterpret_cast<float*>(deq_scratch);
@@ -1175,6 +1644,11 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
             case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q2_K:    launch_kquant_gemv_t<NcQuantType::Q2_K, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q4_0:    launch_kquant_gemv_t<NcQuantType::Q4_0, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q4_1:    launch_kquant_gemv_t<NcQuantType::Q4_1, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q5_0:    launch_kquant_gemv_t<NcQuantType::Q5_0, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q5_1:    launch_kquant_gemv_t<NcQuantType::Q5_1, float>(W.raw, img, C, M, N, K, stream); break;
             default: break;
         }
         return;
@@ -1182,13 +1656,32 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
 
     int dev = 0;
     cudaGetDevice(&dev);
+    const bool has_bf16_tc = nc_device_has_bf16_tc(dev);
+    const bool fp32_pf = nc_use_fp32_prefill(dev);
+    const size_t need = has_bf16_tc
+        ? (size_t)N * (size_t)K
+        : (fp32_pf ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * (size_t)K)
+                   : ((size_t)N * (size_t)K + (size_t)M * (size_t)K));
+    if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
+        std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear_f32 scratch undersized (have=%zu need=%zu ptr=%p)\n",
+                     scratch_elems, need, (const void*)deq_scratch);
+        return;
+    }
     float alpha = 1.0f, beta = 0.0f;
     cublasSetStream(handle, stream);
-    if (nc_device_has_bf16_tc(dev)) {
+    if (has_bf16_tc) {
         nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
                      C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    } else if (fp32_pf) {
+        float* w_f32 = reinterpret_cast<float*>(deq_scratch);
+        float* a_f32 = w_f32 + (int64_t)N * K;
+        nc_dequant_to_f32(W.qtype, W.raw, w_f32, (int64_t)N * K, stream);
+        k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
+        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                     w_f32, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_kquant_linear_f32 f32");
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
@@ -1218,25 +1711,48 @@ void nc_kquant_experts_gpu_batched(
 
     const uint8_t* lat_img = latent_act_pre;
     if (!lat_img) {
-        nc_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim, stream);
+        if (latent_in != nullptr) {
+            nc_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim, stream);
+        }
         lat_img = latent_act_scratch;
     }
     const size_t l_dsz = nc_act_img_dsz(latent_dim);
     const size_t l_cs  = nc_act_img_col_bytes(latent_dim);
-
-    dim3 g1((inter_dim + 7) / 8, n_tasks);
-    switch (w1_qt) {
-        case NcQuantType::Q4_K: k_kquant_moe_w1_batched<NcQuantType::Q4_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
-        case NcQuantType::Q6_K: k_kquant_moe_w1_batched<NcQuantType::Q6_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
-        case NcQuantType::Q5_K: k_kquant_moe_w1_batched<NcQuantType::Q5_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
-        case NcQuantType::Q3_K: k_kquant_moe_w1_batched<NcQuantType::Q3_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
-        case NcQuantType::Q8_0: k_kquant_moe_w1_batched<NcQuantType::Q8_0, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
-        default: break;
-    }
-
-    nc_quant_bf16_to_act_img(inter_scratch, inter_act_scratch, n_tasks, inter_dim, stream);
     const size_t i_dsz = nc_act_img_dsz(inter_dim);
     const size_t i_cs  = nc_act_img_col_bytes(inter_dim);
+
+    if ((inter_dim & 31) == 0) {
+        dim3 g1((inter_dim + 31) / 32, n_tasks);
+        switch (w1_qt) {
+            case NcQuantType::Q4_K: k_kquant_moe_w1_batched_q8<NcQuantType::Q4_K><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+            case NcQuantType::Q6_K: k_kquant_moe_w1_batched_q8<NcQuantType::Q6_K><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+            case NcQuantType::Q5_K: k_kquant_moe_w1_batched_q8<NcQuantType::Q5_K><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+            case NcQuantType::Q3_K: k_kquant_moe_w1_batched_q8<NcQuantType::Q3_K><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+            case NcQuantType::Q8_0: k_kquant_moe_w1_batched_q8<NcQuantType::Q8_0><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+            case NcQuantType::Q2_K: k_kquant_moe_w1_batched_q8<NcQuantType::Q2_K><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+            case NcQuantType::Q4_0: k_kquant_moe_w1_batched_q8<NcQuantType::Q4_0><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+            case NcQuantType::Q4_1: k_kquant_moe_w1_batched_q8<NcQuantType::Q4_1><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+            case NcQuantType::Q5_0: k_kquant_moe_w1_batched_q8<NcQuantType::Q5_0><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+            case NcQuantType::Q5_1: k_kquant_moe_w1_batched_q8<NcQuantType::Q5_1><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+            default: break;
+        }
+    } else {
+        dim3 g1((inter_dim + 7) / 8, n_tasks);
+        switch (w1_qt) {
+            case NcQuantType::Q4_K: k_kquant_moe_w1_batched<NcQuantType::Q4_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+            case NcQuantType::Q6_K: k_kquant_moe_w1_batched<NcQuantType::Q6_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+            case NcQuantType::Q5_K: k_kquant_moe_w1_batched<NcQuantType::Q5_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+            case NcQuantType::Q3_K: k_kquant_moe_w1_batched<NcQuantType::Q3_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+            case NcQuantType::Q8_0: k_kquant_moe_w1_batched<NcQuantType::Q8_0, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+            case NcQuantType::Q2_K: k_kquant_moe_w1_batched<NcQuantType::Q2_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+            case NcQuantType::Q4_0: k_kquant_moe_w1_batched<NcQuantType::Q4_0, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+            case NcQuantType::Q4_1: k_kquant_moe_w1_batched<NcQuantType::Q4_1, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+            case NcQuantType::Q5_0: k_kquant_moe_w1_batched<NcQuantType::Q5_0, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+            case NcQuantType::Q5_1: k_kquant_moe_w1_batched<NcQuantType::Q5_1, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+            default: break;
+        }
+        nc_quant_bf16_to_act_img(inter_scratch, inter_act_scratch, n_tasks, inter_dim, stream);
+    }
 
     dim3 g2((latent_dim + 7) / 8, n_tasks);
     switch (w2_qt) {
@@ -1245,6 +1761,11 @@ void nc_kquant_experts_gpu_batched(
         case NcQuantType::Q5_K: k_kquant_moe_w2_batched<NcQuantType::Q5_K, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::Q3_K: k_kquant_moe_w2_batched<NcQuantType::Q3_K, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::Q8_0: k_kquant_moe_w2_batched<NcQuantType::Q8_0, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q2_K:    k_kquant_moe_w2_batched<NcQuantType::Q2_K, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q4_0:    k_kquant_moe_w2_batched<NcQuantType::Q4_0, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q4_1:    k_kquant_moe_w2_batched<NcQuantType::Q4_1, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q5_0:    k_kquant_moe_w2_batched<NcQuantType::Q5_0, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q5_1:    k_kquant_moe_w2_batched<NcQuantType::Q5_1, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         default: break;
     }
 }
@@ -1264,25 +1785,42 @@ void nc_kquant_experts_gpu_grouped(
     cudaStream_t stream) {
     if (n_groups <= 0 || total_tasks <= 0) return;
 
-    nc_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim, stream);
+    if (latent_in != nullptr) {
+        nc_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim, stream);
+    }
     const size_t l_dsz = nc_act_img_dsz(latent_dim);
     const size_t l_cs  = nc_act_img_col_bytes(latent_dim);
-    dim3 gg((unsigned)((l_cs / 16 + 127) / 128), (unsigned)total_tasks);
-    k_gather_act_img<<<gg, 128, 0, stream>>>(latent_act_scratch, d_group_tok_ids, grouped_latent_scratch, total_tasks, l_cs);
+    // Direct smem gather in w1_grouped skips k_gather_act_img whenever 8 rows fit in 8 KiB smem (100% of Nano L=768!)
+    const bool direct_gather = ((size_t)8 * l_cs <= 8192u) && ((l_cs & 15u) == 0u);
+    const uint8_t* w1_lat_img = direct_gather ? latent_act_scratch : grouped_latent_scratch;
+    const int32_t* w1_tok_ids = direct_gather ? d_group_tok_ids : nullptr;
+    if (!direct_gather) {
+        dim3 gg((unsigned)((l_cs / 16 + 127) / 128), (unsigned)total_tasks);
+        k_gather_act_img<<<gg, 128, 0, stream>>>(latent_act_scratch, d_group_tok_ids, grouped_latent_scratch, total_tasks, l_cs);
+    }
+
+    const size_t i_dsz = nc_act_img_dsz(inter_dim);
+    const size_t i_cs  = nc_act_img_col_bytes(inter_dim);
+    uint8_t* fused_i_q8 = ((inter_dim & 31) == 0) ? inter_act_scratch : nullptr;
 
     dim3 g1((inter_dim + 31) / 32, n_groups);
     switch (w1_qt) {
-        case NcQuantType::Q4_K: k_kquant_moe_w1_grouped<NcQuantType::Q4_K><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
-        case NcQuantType::Q6_K: k_kquant_moe_w1_grouped<NcQuantType::Q6_K><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
-        case NcQuantType::Q5_K: k_kquant_moe_w1_grouped<NcQuantType::Q5_K><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
-        case NcQuantType::Q3_K: k_kquant_moe_w1_grouped<NcQuantType::Q3_K><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
-        case NcQuantType::Q8_0: k_kquant_moe_w1_grouped<NcQuantType::Q8_0><<<g1, 256, 0, stream>>>(grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+        case NcQuantType::Q4_K: k_kquant_moe_w1_grouped<NcQuantType::Q4_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q6_K: k_kquant_moe_w1_grouped<NcQuantType::Q6_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q5_K: k_kquant_moe_w1_grouped<NcQuantType::Q5_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q3_K: k_kquant_moe_w1_grouped<NcQuantType::Q3_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q8_0: k_kquant_moe_w1_grouped<NcQuantType::Q8_0><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q2_K: k_kquant_moe_w1_grouped<NcQuantType::Q2_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q4_0: k_kquant_moe_w1_grouped<NcQuantType::Q4_0><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q4_1: k_kquant_moe_w1_grouped<NcQuantType::Q4_1><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q5_0: k_kquant_moe_w1_grouped<NcQuantType::Q5_0><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q5_1: k_kquant_moe_w1_grouped<NcQuantType::Q5_1><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
         default: break;
     }
 
-    nc_quant_bf16_to_act_img(inter_scratch, inter_act_scratch, total_tasks, inter_dim, stream);
-    const size_t i_dsz = nc_act_img_dsz(inter_dim);
-    const size_t i_cs  = nc_act_img_col_bytes(inter_dim);
+    if (!fused_i_q8) {
+        nc_quant_bf16_to_act_img(inter_scratch, inter_act_scratch, total_tasks, inter_dim, stream);
+    }
 
     dim3 g2((latent_dim + 7) / 8, n_groups);
     switch (w2_qt) {
@@ -1291,6 +1829,11 @@ void nc_kquant_experts_gpu_grouped(
         case NcQuantType::Q5_K: k_kquant_moe_w2_grouped<NcQuantType::Q5_K><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::Q3_K: k_kquant_moe_w2_grouped<NcQuantType::Q3_K><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::Q8_0: k_kquant_moe_w2_grouped<NcQuantType::Q8_0><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q2_K:    k_kquant_moe_w2_grouped<NcQuantType::Q2_K><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q4_0:    k_kquant_moe_w2_grouped<NcQuantType::Q4_0><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q4_1:    k_kquant_moe_w2_grouped<NcQuantType::Q4_1><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q5_0:    k_kquant_moe_w2_grouped<NcQuantType::Q5_0><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q5_1:    k_kquant_moe_w2_grouped<NcQuantType::Q5_1><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         default: break;
     }
 }

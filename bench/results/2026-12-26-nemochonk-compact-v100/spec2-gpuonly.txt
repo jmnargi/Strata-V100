@@ -1,0 +1,5 @@
+SPEC2 arith              plain  35 tok 1.972s (17.8 t/s) | spec  35 tok 0.882s (39.7 t/s) x2.24 | identical YES (prefix 35/35) | cycles 20 tau 1.70 plain-cycles 8 | pred used 0 0/0 | look used 0 0/0 (tries 14 found 1 long-enough 1 meanL 3.0) | mtp used 12 14/28
+SPEC2 lru                plain 128 tok 6.592s (19.4 t/s) | spec 128 tok 6.384s (20.1 t/s) x1.03 | identical YES (prefix 128/128) | cycles 91 tau 1.40 plain-cycles 55 | pred used 0 0/0 | look used 1 1/3 (tries 90 found 6 long-enough 6 meanL 4.8) | mtp used 35 35/58
+SPEC2 refactor           plain 128 tok 6.357s (20.1 t/s) | spec 128 tok 6.252s (20.5 t/s) x1.02 | identical YES (prefix 128/128) | cycles 98 tau 1.30 plain-cycles 64 | pred used 0 0/0 | look used 0 0/0 (tries 97 found 12 long-enough 12 meanL 6.3) | mtp used 34 29/44
+SPEC2 TOTAL plain 19.5 tok/s, spec 21.5 tok/s (x1.10); outputs identical for 3 of 3 prompts; window cost ms: T1=45.43(125) T2=84.20(47) T3=143.06(16) T4=165.33(16) 
+SPEC2 CYCLES 209 (plain 127), tau 1.38, draft 0.75 ms/cycle, verify 63.89 ms/cycle
