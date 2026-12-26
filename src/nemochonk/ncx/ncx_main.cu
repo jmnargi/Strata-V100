@@ -1790,6 +1790,15 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         }
 #endif
         const double plan_base_gib = std::min((double)tb0, (double)fb0 + 0.78 * 1073741824.0) / 1073741824.0;
+#if !defined(STRATA_USE_HIP)
+        // V100 fork: on a 16 GB Volta card the BF16 KV cache costs ~0.4 GiB more than Q8_0 at 64K, which is ~150 more hot expert slots
+        // (measured +6-8% decode); Q8_0 attention parity is cos 0.99999. An explicit --kv / NCX_KV_TYPE still wins.
+        if (!kv_pinned && kv_type == NcKvType::BF16 && arch.cls == ncx::ArchClass::VOLTA && (double)arch.vram_bytes <= 17.5 * 1073741824.0) {
+            kv_type = NcKvType::Q8_0;
+            kv_source = "V100 16 GB profile default";
+            std::fprintf(stderr, "[ncx] Volta 16 GB: Q8_0 KV cache by default (expert pool headroom; --kv bf16 keeps BF16)\n");
+        }
+#endif
         Plan p = plan(plan_base_gib, vram_cap_gib);
 #if defined(STRATA_USE_HIP)
         if (arch.cls == ncx::ArchClass::RDNA4 && !tmax_explicit && !std::getenv("NCX_TMAX") && Tmax < 4096 && p.full) {
@@ -2300,7 +2309,11 @@ void Engine::setup_experts() {
                 base_reserve_gib = std::max(base_reserve_gib, wddm_floor);
             }
 #else
-            const double wddm_floor = tb_gib >= 11.0 ? 1.15 : 0.75;
+            // V100 fork: a dedicated 16 GB Volta card (no display output) can keep only 128 MiB free and give the rest to the
+            // expert pool (+~600 hot slots vs the 1.15 GiB WDDM floor: measured +10-13% decode, +5% prefill). NCX_WDDM_RESERVE_MIB
+            // raises it again for machines where the V100 drives a desktop.
+            const bool volta_16g = arch.sm == 70 && tb_gib >= 11.0 && tb_gib < 17.0;
+            const double wddm_floor = volta_16g ? 0.125 : (tb_gib >= 11.0 ? 1.15 : 0.75);
             base_reserve_gib = std::max(base_reserve_gib, wddm_floor);
 #endif
         }
@@ -2882,8 +2895,6 @@ void Engine::setup_experts() {
             (void)cudaGetLastError();
         }
 #endif
-        // Ampere class: when the pool already holds a large share of the experts the PCIe copy path is faster than computing the misses on the CPU (3090: 90.7 vs 83.7-85.5 tok/s)
-        if (!cpu_explicit && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
         if (probe_thr > 0 && link_gbs <= 0.0) {
             // Probe pinned H2D bandwidth with ASPM / Gen1 idle wake-up retry (PR #10436) using a light 32 MiB buffer so 8 GB cards never OOM during probe.
             void* hp = nullptr;
@@ -2923,6 +2934,11 @@ void Engine::setup_experts() {
             if (hp) cudaFreeHost(hp);
             (void)cudaGetLastError();
         }
+        // Ampere class: when the pool already holds a large share of the experts the PCIe copy path is faster than computing the misses on the CPU (3090: 90.7 vs 83.7-85.5 tok/s)
+        // V100 fork: only when the host link is fast enough for copies to beat CPU miss compute (>= 8 GB/s). On a Gen3 x4 link (2.8 GB/s)
+        // turning CPU experts off at 35% pool coverage cost 32.6 vs 44.6 tok/s on GSQ-RCO IQ2_XS (6255 hot slots = 43.6% coverage): keep CPU misses.
+        const bool copy_link_ok = link_gbs <= 0.0 || link_gbs >= 8.0;
+        if (!cpu_explicit && copy_link_ok && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
         if (cpu_env) thr = std::atoi(cpu_env);
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
@@ -2979,10 +2995,11 @@ void Engine::setup_experts() {
             // Windows APU (Strix Halo, 890M): the GPU memory IS system RAM, a pinned tier next to the GPU's own share would starve the machine (it hung once).
             // Auto = no pinned tier there (the old behaviour); an explicit --ram-gib still wins.
             if (arch.integrated && !std::getenv("NCX_UMA_RAM_TIER")) ram_budget_gib = 0;
-            // Discrete Windows hosts: try up to 22 GiB on 64 GB+ hosts (the 4-step backoff below handles any WDDM pin ceiling safely),
-            // else cap at 14 GiB and let auto pageable overflow hold the rest.
+            // Discrete Windows hosts: on 64 GB+ hosts pin up to 34 GiB (covers the 30.7 GiB Compact expert set with no pageable
+            // tail: pageable experts get trimmed/paged under disk load and stall decode/prefill); 36 GB+ keeps the old 22 GiB cap,
+            // smaller hosts 14 GiB. The 4-step backoff below handles any WDDM pin ceiling safely.
             else {
-                const double win_pin_cap = avail_gib >= 36.0 ? 22.0 : 14.0;
+                const double win_pin_cap = avail_gib >= 64.0 ? 34.0 : avail_gib >= 36.0 ? 22.0 : 14.0;
                 if (ram_budget_gib > win_pin_cap) ram_budget_gib = win_pin_cap;
             }
 #elif defined(STRATA_USE_HIP)

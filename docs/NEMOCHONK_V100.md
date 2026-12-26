@@ -35,6 +35,7 @@ quant tiers, zstd/stb deps) and sets `70` in the standalone CMake auto-architect
 | `NemoChonk-Nano-95B-A7B-DMTP5.strata` | 1,075,544,064 (1.00 GiB) | drafter | optional |
 | `NemoChonk-Nano-95B-A7B-Vision.strata` | 1,742,110,720 (1.62 GiB) | vision | optional |
 | `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` | 39,965,122,144 (37.22 GiB) | IQ3_S, 33.16 GiB | alternative official GGUF (ncx `--model *.gguf`) |
+| `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf` | 31,086,095,968 (28.95 GiB) | IQ2_XS, 25.25 GiB | fastest decode / lowest RAM on this V100 (measured 44.6 tok/s decode, 25.25 GiB pinned) |
 
 Source: `strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata` at revision
 `d3b310494081437ae27c6617e733d733ce43a098` (SHA-256 pinned in `tools/nemochonk.py`).
@@ -42,6 +43,8 @@ Source: `strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata` at revision
 ```sh
 python tools/nemochonk.py fetch-pack --build compact --rate 20
 # -> K:/AIModels/NemoChonk-Strata/{Compact,DMTP5,Vision}.strata + tokenizer/
+python tools/nemochonk.py fetch-pack --build gsq-iq2-xs --out K:/AIModels/NemoChonk-GGUF-GSQ --rate 20
+# -> K:/AIModels/NemoChonk-GGUF-GSQ/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf (needs tokenizer too: omit --no-tokenizer)
 ```
 
 `--rate` is a download cap in MB/s (0 = unlimited); downloads resume from a partial file and
@@ -93,56 +96,62 @@ re-checked against the existing `K:/AIModels/NemoChonk-GGUF/nemochonk-nano-95b-a
 - `ncx` on the Compact pack: `s5check`, chat (`17*23` -> `391`), 65K prefill ladder, decode
   (plain and DMTP-5) - see Results below.
 
-## Results
+## V100 fork tuning beyond upstream
+
+The upstream Volta profile was measured on V100-SXM2/PCIE-32GB with a fast link. On this
+Gen3 **x4** card (`pcie.link.width.max = 16`, `current = 4`; pinned H2D probe **2.8 GB/s**)
+five fork changes in `src/nemochonk/ncx` are worth +16-38%:
+
+1. **Auto-pin all host experts on 64 GB+ Windows hosts** (`ncx_main.cu`: cap 22 -> 34 GiB).
+   Pinned 30.72 GiB, pageable 0. Pageable slabs were trimmed/paged under disk load:
+   8K-prompt prefill 561 -> 691 tok/s (+23%), short serve decode 20.4-26.5 -> 26.5 tok/s.
+2. **Volta 16 GB VRAM reserve** (`ncx_arch.hpp` reserve 0.0625 GiB; `ncx_main.cu` WDDM floor
+   for `sm_70` 11-17 GB 1.15 -> 0.125 GiB, `NCX_WDDM_RESERVE_MIB` re-raises it): pool
+   3,447 -> 4,031-4,184 hot slots (+17-21%), serve short decode 26.5 -> 29.5-30.0 tok/s.
+3. **Q8_0 KV cache default on 16 GB Volta** (`--kv bf16` keeps BF16; attention parity cos
+   0.99999): frees ~0.39 GiB at 64K -> more pool slots and faster long-context attention.
+4. **Grouped DP4A X16 expert prefill on Volta** (was FP16 WMMA; `NCX_GROUPED_DP4A=0`
+   restores): 8K 636 -> 651 tok/s, 65K 959 -> 1,022 tok/s (+6.6%).
+5. **Slow-link CPU-expert rule**: the "pool >= 35% coverage -> CPU experts off" shortcut now
+   requires host link >= 8 GB/s. On the x4 link IQ2_XS runs 44.6 tok/s with CPU misses on vs
+   32.4 tok/s with them off (+38%).
+
+Rejected experiments: promo budget/off, 10/12 CPU threads, `NCX_TMAX` 512/2048, trunk
+`NCX_PP_DP4A=1`, `NCX_PP_LM_MAX=65536` super-batch, `NCX_PP_CHUNK=8192`, DMTP5 dcut/depth
+variants (details in the report). `NCX_SPEC_CPU=0` remains the bit-identity escape hatch.
+
+## Results (Compact pack, tuned defaults)
 
 Measured 2026-12-26 on this host: Tesla V100-PCIE-16GB (sm_70, 80 SMs, 15.9 GiB usable
 VRAM, driver 560.76, CUDA 12.6, 250 W limit), AMD Ryzen 5 3600 (6C/12T, AVX2, no AVX-512),
-128 GiB RAM. The card's slot currently trains at **PCIe Gen3 x4** (2.8 GB/s pinned H2D
-measured by `ncx`); the earlier Gen3 x16 slot is not in use today.
+128 GiB RAM, PCIe Gen3 x4 (2.8 GB/s).
 
 Model: `NemoChonk-Nano-95B-A7B-Compact.strata` (35.53 GiB, SHA-256 verified) at `--ctx 65536`,
-default Volta profile (`Tmax 1024`, int8 dp4a experts, FP16-TC trunk, CPU miss pool 6 threads).
+defaults: `Tmax 1024`, FP16-TC trunk, grouped DP4A X16 experts, int8 dp4a decode experts,
+Q8_0 KV, 6 CPU AVX2 threads, 64 MiB reserve / 128 MiB WDDM floor, auto-pinned 30.72 GiB.
 
-| Item | Measured |
-| --- | --- |
-| Load + hot-expert seed | 17.7 s + 14.5 s |
-| VRAM | 14.75 GiB of 15.86 GiB budget (trunk 4.33 + expert pool 8.19 = 3447 hot slots + 128 scratch + state) |
-| Host RAM | 22.00 GiB pinned + 8.72 GiB pageable = **30.72 GiB** experts (under the 70 GB budget) |
-
-Prefill (no DMTP5, `ncx bench`, cold request per size; Tmax 1024, pool borrows hot slots):
-
-| Prompt tokens | Prefill (tok/s) | Time |
-| ---: | ---: | ---: |
-| 2,048 | 202.4 | 10.12 s |
-| 8,192 | 553.1 | 14.81 s |
-| 16,384 | 771.2 | 21.25 s |
-| 32,768 | **912.1** | 35.92 s |
-| 65,280 | 877.6 | 74.38 s |
-
-Plain greedy decode (bench, 64 tokens): **24.46 tok/s** (2.62 s, expert hit rate 73.9%,
-3.59 GiB expert slabs fetched over PCIe during decode).
-
-DMTP5 speculative decode (`ncx spec2 --gen 128`, `--dmtp5 DMTP5.strata`, 0.354 GiB loaded):
-
-| Mode | Plain | Spec | Speedup | Identical to plain greedy |
-| --- | ---: | ---: | ---: | --- |
-| Default (concurrent CPU miss compute) | 28.3 tok/s | **34.1 tok/s** | x1.21 | 1 of 3 prompts |
-| `NCX_SPEC_CPU=0` | 19.5 tok/s | 21.5 tok/s | x1.10 | 3 of 3 prompts |
-
-The short `17*23` reply hits 39.7 tok/s (x2.24) with identical output; longer 128-token
-coding replies gain 2-3% at tau 1.30-1.40. Use `NCX_SPEC_CPU=0` when bit-identical greedy
-output is required.
+| Item | Upstream defaults | V100 fork tuned |
+| --- | ---: | ---: |
+| Load + hot-expert seed (cold / cached file) | 17.7 + 14.5 s | 92 s cold (disk indexing) / 18-20 s cached |
+| VRAM | 14.75 GiB (pool 3,447 slots) | 15.80 GiB (trunk 4.33 + pool 9.43 = 4,031 slots + 128 scratch) |
+| Host RAM | 22.00 pinned + 8.72 pageable | **30.72 GiB pinned + 0 pageable** |
+| Prefill 2,048 / 8,192 / 16,384 / 32,768 / 65,280 tok | 202.4 / 553.1 / 771.2 / 912.1 / 877.6 tok/s | **210.6 / 677.1 / 923.2 / 1,070.0 / 1,016.9 tok/s** |
+| Decode, 64 greedy tokens | 24.46 tok/s | **29.90 tok/s** (76.4% hit, 3.28 GiB fetched) |
+| DMTP5 spec2 (`--gen 128`, 3 prompts) | plain 28.3 / spec 34.1 tok/s (1/3 identical) | plain **33.2** / spec **39.4 tok/s** x1.19 (**3/3 identical**, tau 1.66) |
+| IQ2_XS GGUF (28.95 GiB, 25.25 GiB pinned) | CPU experts off at 43.6% pool coverage: 32.4 tok/s decode | **44.55 tok/s** decode (81.8% hit); 8K 643.1 / 65K 778.5 tok/s prefill; chat `391` |
 
 Correctness on the V100:
 - `17*23` chat (`<s>[MODEL_SETTINGS]{"reasoning_effort":"low"}[/MODEL_SETTINGS][INST]What is
-  17*23? Answer with just the number.[/INST]`, greedy 64): `[THINK]...[/THINK]391` - same
-  answer with and without `--dmtp5`.
+  17*23? Answer with just the number.[/INST]`, greedy): `[THINK]...[/THINK]391` on Compact
+  plain, Compact `--dmtp5`, and IQ2_XS.
 - `nc_unit_test.exe`: ALL UNIT TESTS PASS (sm_70).
-- `ncx s5check`: PASS (S2_E8P / S3_K / S6_K / S8_K / MXFP4 sections match the embedded golden).
+- `ncx s5check`: PASS (S2_E8P / S3_K / S6_K / S8_K / MXFP4 match the embedded golden).
+- `ncx spec2` final: identical to plain greedy on 3/3 prompts.
 - GGUF path: `strata-nemochonk --model K:/AIModels/NemoChonk-GGUF/nemochonk-nano-95b-a7b-q8_0.gguf`
   loads in 132 s, answers `17*23` -> `391`, decode 19.67 tok/s, 22.9% VRAM expert residency.
 
-Raw JSON: `bench/results/2026-12-26-nemochonk-compact-v100/bench.json`. Full report:
+Raw JSON: `bench/results/2026-12-26-nemochonk-compact-v100/bench.json` (tuned),
+`bench-upstream-defaults.json` (before), `exp_*.json`, `iq2xs_*.json`. Full report:
 [benchmarks/2026-12-26-nemochonk-compact-strata-v100.md](../benchmarks/2026-12-26-nemochonk-compact-strata-v100.md).
 
 ## llama.cpp V100 backend (legacy 64K benchmark)
@@ -169,8 +178,11 @@ peaks at **1,033 tok/s** (32K) and sustains **912 tok/s** at 65,215 prompt token
 ## Limits
 
 - Single-card measurements. Two-GPU / Peer-Direct paths compile but were not measured here
-  (one V100 installed). The current PCIe link reports Gen3 x4, not x16; expert streaming
-  bandwidth depends on the slot.
+  (one V100 installed). The card's link negotiates **Gen3 x4** although the device supports
+  x16 (`pcie.link.width.max = 16`); reseating to an x16 slot is the biggest hardware lever
+  (the earlier x16 llama.cpp report was ~2x faster on prefill). All numbers here are on x4.
 - Vision (`--vision Vision.strata`) is loaded by `ncx` but was not exercised; text path only.
-- GSQ-RCO IQ GGUF quantizations are supported by the ported `ncx` code and unit-tested at the
-  codec level; only the `.strata` Compact pack was measured end to end here.
+- GSQ-RCO GGUFs are supported by the ported `ncx`; IQ2_XS was measured end to end here
+  (decode/correctness/prefill), the other sizes only unit-tested at the codec level.
+- The spec2 bit-identical result (3/3) holds on the tuned defaults; with different pool/CPU
+  configurations use `NCX_SPEC_CPU=0` to force GPU-only verification if exact parity matters.

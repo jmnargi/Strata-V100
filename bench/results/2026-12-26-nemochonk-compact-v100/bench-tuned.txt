@@ -1,0 +1,11 @@
+[ncx] Volta 16 GB: Q8_0 KV cache by default (expert pool headroom; --kv bf16 keeps BF16)
+[ncx] PLAN: context 0.78 + trunk 4.33 + state 0.03 (kv_max 0.39 elastic) + scratch 0.81 + experts 9.85 (pool 3165) = 15.80 GiB of budget 15.86 GiB
+[ncx] experts: POOL 4031 exact-size hot slots + 128 scratch x 3.19 MiB (9.43 GiB VRAM), pinned RAM 30.72 GiB, pageable RAM 0.00 GiB, seeded 4031 hot experts in 80.5s
+[ncx] READY: trunk 4.33 GiB + experts 9.43 GiB (pool) + state 0.42 GiB; GPU used 15.80 GiB of 15.86 GiB (plan 15.80 GiB, delta -3 MiB); load 92.6s
+[ncx] grouped prefill experts active (DP4A X16)
+[bench] prefill 2048 tokens: 9.72s = 210.6 tok/s
+[bench] prefill 8192 tokens: 12.10s = 677.1 tok/s
+[bench] prefill 16384 tokens: 17.75s = 923.2 tok/s
+[bench] prefill 32768 tokens: 30.62s = 1070.0 tok/s
+[bench] prefill 65280 tokens: 64.20s = 1016.9 tok/s
+[bench] decode 64 tokens: 2.14s = 29.90 tok/s (expert hit rate 0.764, fetched 3.28 GiB, SSD reads 0)

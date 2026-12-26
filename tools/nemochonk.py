@@ -64,6 +64,13 @@ PACK_AUX = [
     ("NemoChonk-Nano-95B-A7B-Vision.strata", 1_742_110_720,
      "61441ddcea8bba6e78495407f3e85ce6b2d04b9c15a16012b664d32c4b7259bf"),
 ]
+# Official ISTA-DASLab GSQ-RCO GGUFs read by the same ncx runtime (smaller expert slabs: IQ2_XS 28.95 GiB file, 25.25 GiB experts).
+GSQ_REPO = "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+GSQ_REVISION = "e91443894077fb5c48c426c242fe05e277bf9137"
+GSQ_BUILDS = {
+    "gsq-iq2-xs": ("NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf", 31_086_095_968,
+                   "4ad38de37c7f537aa6ee4d23699a890f2b1fd05d9c91f53325353e8ebc15997a"),
+}
 PACK_TOKENIZER = ["tekken.json", "tokenizer.json", "chat_template.jinja", "tokenizer_config.json",
                   "generation_config.json", "config.json", "params.json", "preprocessor_config.json"]
 DEFAULT_PACKS = Path("K:/AIModels/NemoChonk-Strata")
@@ -642,14 +649,17 @@ def fetch_pack_file(repo: str, rev: str, name: str, dest: Path, expected: int, s
 def cmd_fetch_pack(a) -> int:
     out = Path(a.out).resolve()
     build = a.build
-    if build not in PACK_BUILDS:
-        raise SystemExit(f"unknown build {build!r}; pick from {', '.join(PACK_BUILDS)}")
-    files = [PACK_BUILDS[build]]
-    if not a.no_aux:
-        files += PACK_AUX
-    print(f"Fetching {build} pack + aux into {out}@{PACK_REVISION[:10]} ...", flush=True)
+    if build in GSQ_BUILDS:
+        repo, rev, files = GSQ_REPO, GSQ_REVISION, [GSQ_BUILDS[build]]
+    elif build in PACK_BUILDS:
+        repo, rev, files = PACK_REPO, PACK_REVISION, [PACK_BUILDS[build]]
+        if not a.no_aux:
+            files += PACK_AUX
+    else:
+        raise SystemExit(f"unknown build {build!r}; pick from {', '.join([*PACK_BUILDS, *GSQ_BUILDS])}")
+    print(f"Fetching {build} into {out}@{rev[:10]} ...", flush=True)
     for name, size, sha in files:
-        fetch_pack_file(PACK_REPO, PACK_REVISION, name, out / name, size, sha,
+        fetch_pack_file(repo, rev, name, out / name, size, sha,
                         rate_mbps=a.rate, verify=not a.no_verify)
     if not a.no_tokenizer:
         tok = out / "tokenizer"
@@ -663,7 +673,7 @@ def cmd_fetch_pack(a) -> int:
             with urllib.request.urlopen(req, timeout=120) as r:
                 dest.write_bytes(r.read())
             print(f"  tokenizer/{name}: {dest.stat().st_size} B", flush=True)
-    print(f"pack ready: {out / PACK_BUILDS[build][0]}")
+    print(f"pack ready: {out / files[0][0]}")
     return 0
 
 
@@ -836,7 +846,8 @@ def build_parser() -> argparse.ArgumentParser:
     m.set_defaults(func=cmd_bench)
 
     fp_ = sub.add_parser("fetch-pack", help="download the native .strata pack (Compact/Ultra + DMTP5 + Vision + tokenizer)")
-    fp_.add_argument("--build", choices=sorted(PACK_BUILDS), default="compact")
+    fp_.add_argument("--build", choices=sorted([*PACK_BUILDS, *GSQ_BUILDS]), default="compact",
+                     help="compact/ultra .strata pack or gsq-iq2-xs GGUF")
     fp_.add_argument("--out", default=str(DEFAULT_PACKS))
     fp_.add_argument("--rate", type=float, default=0.0, help="download rate limit in MB/s (0 = unlimited)")
     fp_.add_argument("--no-aux", action="store_true", help="skip the DMTP5 and Vision shards")

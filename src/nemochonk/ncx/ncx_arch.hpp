@@ -292,6 +292,8 @@ inline ArchConfig arch_table(ArchClass c) {
             k.spec_mtp = true;
             k.spec_gate = 0.0;
             k.dcut = 0.35f;
+            k.reserve_gib = 0.0625;  // V100 fork: 64 MiB reserve (was 0.375) gives a 16 GB card ~+500 expert slots; measured +10-13% decode, +5% prefill
+            k.grouped_dp4a = 2;      // V100 fork: INT8 DP4A x16 grouped expert prefill beat FP16 WMMA on Compact (measured 8K 651 vs 636, 65K 1022 vs 959 tok/s); NCX_GROUPED_DP4A=0 restores FP16
             // GSQ-RCO GGUF (2.75.gguf): Tesla V100-PCIE-32GB (pool 13761 slots, 99.3% hit, W2P=2, FP16 TC trunk + grouped dp4a PP) PP4096 813.3 / dec 82.25 tok/s.
             k.source = "Tesla V100-SXM2 16 GB (sm_70): FP16 TC trunk (S8_K + S4_K/S3_K) & grouped experts, trunk_dp, Fast Partial-MTP, borrowed PP 4096";
             break;
