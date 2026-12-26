@@ -1,0 +1,1 @@
+{"prefill_tok_s":{"8192":636.2,"65280":956.3},"decode_tok_s":24.75,"decode_tokens":16,"vram_used_gib":15.86,"ram_used_gib":0.00,"ssd_reads":false,"ssd_read_count":0,"expert_hit_rate":0.6656,"expert_mode":"pool","expert_bytes_fetched_decode_gib":0.813,"max_ctx":65536,"tmax":1024}

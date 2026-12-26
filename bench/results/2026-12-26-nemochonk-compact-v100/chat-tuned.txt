@@ -1,0 +1,15 @@
+{"load_s": 92.1, "done": ["DONE", "35", "28", "1380.09", "1640.61", "stop", "0", "0", "0", "8299", "12800", "0", "0"], "text": "[THINK]I need to respond with just the number. 17*23 = 391 (17*20=340 +51=391). Respond 391.[/THINK]391</s>"}
+| [ncx] Volta 16 GB: Q8_0 KV cache by default (expert pool headroom; --kv bf16 keeps BF16)
+| [ncx] host link 2.8 GB/s (pinned H2D): CPU experts on (off at >= 18 GB/s)
+| [ncx] experts: POOL 4184 exact-size hot slots + 128 scratch x 3.19 MiB (9.76 GiB VRAM), pinned RAM 30.72 GiB, pageable RAM 0.00 GiB, seeded 4184 hot experts in 78.7s
+| [ncx] READY: trunk 4.33 GiB + experts 9.76 GiB (pool) + state 0.08 GiB; GPU used 15.79 GiB of 15.86 GiB (plan 15.80 GiB, delta -11 MiB); load 90.8s
+{"load_s": 92.3, "done": ["DONE", "35", "28", "1413.97", "1506.24", "stop", "15", "22", "0", "7464", "12231", "0", "0"], "text": "[THINK]I need to respond with just the number. 17*23 = 391 (17*20=340 +51=391). Respond 391.[/THINK]391</s>"}
+| [ncx] Volta 16 GB: Q8_0 KV cache by default (expert pool headroom; --kv bf16 keeps BF16)
+| [ncx] host link 2.8 GB/s (pinned H2D): CPU experts on (off at >= 18 GB/s)
+| [ncx] experts: POOL 4014 exact-size hot slots + 128 scratch x 3.19 MiB (9.40 GiB VRAM), pinned RAM 30.72 GiB, pageable RAM 0.00 GiB, seeded 4014 hot experts in 78.1s
+| [ncx] READY: trunk 4.33 GiB + experts 9.40 GiB (pool) + state 0.08 GiB; GPU used 15.43 GiB of 15.86 GiB (plan 15.80 GiB, delta -381 MiB); load 90.2s
+{"load_s": 19.9, "done": ["DONE", "29", "28", "746.14", "857.52", "stop", "0", "0", "0", "9600", "11582", "0", "0"], "text": "[THINK]I need to respond with just the number. 17*23 = 391. I'll respond with just 391.[/THINK]391</s>"}
+| [ncx] Volta 16 GB: Q8_0 KV cache by default (expert pool headroom; --kv bf16 keeps BF16)
+| [ncx] host link 2.8 GB/s (pinned H2D): CPU experts off (off at >= 18 GB/s)
+| [ncx] experts: POOL 6442 exact-size hot slots + 128 scratch x 2.16 MiB (11.29 GiB VRAM), pinned RAM 25.25 GiB, pageable RAM 0.00 GiB, seeded 6442 hot experts in 16.2s
+| [ncx] READY: trunk 2.72 GiB + experts 11.29 GiB (pool) + state 0.08 GiB; GPU used 15.78 GiB of 15.86 GiB (plan 15.80 GiB, delta -22 MiB); load 18.9s

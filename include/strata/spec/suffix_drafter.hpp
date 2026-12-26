@@ -22,6 +22,12 @@ public:
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
+    /// Compatibility hook for the NemoChonk engine, which calls it after construction. This older drafter has no
+    /// optional STRATA_SUFFIX_* extensions, so there is nothing to configure.
+    void configure_from_env() {}
+    /// Compatibility hook for the NemoChonk engine's lookup-draft statistics (unused by this older drafter).
+    void observe(int /*drafted*/, int /*accepted*/) {}
+
     void reset();
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
