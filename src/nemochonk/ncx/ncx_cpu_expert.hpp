@@ -40,6 +40,9 @@ public:
     void submit(const NcxCpuExpertJob* jobs, int n);
     void wait();
     int threads() const;
+    // V100 fork: change how many of the spawned workers may claim work (prefill vs decode).
+    void set_active(int n);
+    int active() const;
     const char* isa() const;  // "avx512", "avx2" or "scalar"
     // force a kernel set ("avx512", "avx2", "scalar"); returns false if the CPU lacks it. For tests.
     bool force_isa(const char* name);

@@ -153,8 +153,16 @@ Q8_0 KV, 6 CPU AVX2 threads, 64 MiB reserve / 128 MiB WDDM floor, auto-pinned 30
 | Prefill 2,048 / 8,192 / 16,384 / 32,768 / 65,280 tok | 202.4 / 553.1 / 771.2 / 912.1 / 877.6 tok/s | **210.6 / 677.1 / 923.2 / 1,070.0 / 1,016.9 tok/s** |
 | Decode, 64 greedy tokens | 24.46 tok/s | **29.90 tok/s** (76.4% hit, 3.28 GiB fetched) |
 | DMTP5 spec2 (`--gen 128`, 3 prompts) | plain 28.3 / spec 34.1 tok/s (1/3 identical) | plain **33.2** / spec **39.4 tok/s** x1.19 (**3/3 identical**, tau 1.66) |
-| Compact-S4K-B repacked pack (33.68 GiB, same 30.72 GiB pinned, 5,027 hot slots) | — | **36.42 tok/s** decode (76.4 -> 80.8% hit), prefill 228.7/708.8/942.6/1,070.7/1,024.2 tok/s; trunk SNR 20.6 dB, chat `391` |
+| Compact-S4K-B repacked pack (33.68 GiB, same 30.72 GiB pinned, 5,027 hot slots) | — | **39.10 tok/s** decode with dynamic 6/8 CPU threads (36.42 static 6; 80.8% hit), prefill 228.8/708.6/939.8/1,063.5/1,024.3 tok/s; trunk SNR 20.6 dB, chat `391` |
 | IQ2_XS GGUF (28.95 GiB, 25.25 GiB pinned) | CPU experts off at 43.6% pool coverage: 32.4 tok/s decode | **44.55 tok/s** decode (81.8% hit); 8K 643.1 / 65K 778.5 tok/s prefill; chat `391` |
+
+Dynamic CPU-expert workers: on Volta the pool spawns `hc/2 + 2` AVX2 workers (8 on this
+6C/12T host), keeps 6 active during prefill (`pp_begin`, freeing cores for PCIe read-ahead), and
+wakes all 8 for `T <= 8` decode/window steps (`forward`). Bit-identical logits to static 6
+(top-1 100%, KL 0.00000 over 160 positions); decode +7.4% on the 64-token bench, +5.0% on
+natural 4K, +6.6% on short-prompt decode, with prefill unchanged. Override with
+`NCX_CPU_THREADS_PREFILL`; `--cpu-experts N` fixes a static count. `NCX_CPU_INT8=1` is a separate
+opt-in (~+26% decode, 23% greedy token agreement over 128 tokens) and is not default.
 
 Correctness on the V100:
 - `17*23` chat (`<s>[MODEL_SETTINGS]{"reasoning_effort":"low"}[/MODEL_SETTINGS][INST]What is

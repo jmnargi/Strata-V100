@@ -148,6 +148,42 @@ but regressed short/64-token decode 29.90 -> 22.13 tok/s, so 6 threads remains t
 Long-context chat benefits from SMT overlap; short decode regresses, so **6 stays the code
 default** and `--cpu-experts 8` is an opt-in for long-context chat.
 
+## Dynamic CPU-expert worker count (2026-12-27, S4K-B)
+
+On the 6C/12T AVX2 host, 8 CPU expert threads speed up decode (misses are computed on the CPU)
+but steal cores from the 4-worker PCIe read-ahead pool during long prefill. The pool now spawns
+`hc/2 + 2` workers on Volta (8 here), activates `hc/2` (6) during prefill via `pp_begin`, and
+activates all 8 on `T <= 8` decode/window steps via `forward`. Inactive workers sleep without
+spinning. `NCX_CPU_THREADS_PREFILL` overrides the prefill count; `--cpu-experts N` pins a static
+worker count (no dynamic switching).
+
+Before = static 6 threads (`--cpu-experts 6`, identical math); after = dynamic 6/8.
+Measured on `Compact-S4K-B.strata`, `--ctx 65536`, Gen3 x4 link, warm pack cache.
+
+| Workload | Before (static 6) | After (dynamic 6/8) | Change |
+| --- | ---: | ---: | ---: |
+| Prefill 2,048 tok | 228.7 tok/s | 228.8 tok/s | +0.0% |
+| Prefill 8,192 tok | 708.8 tok/s | 708.6 tok/s | -0.0% |
+| Prefill 16,384 tok | 942.6 tok/s | 939.8 tok/s | -0.3% |
+| Prefill 32,768 tok | 1,070.7 tok/s | 1,063.5 tok/s | -0.7% |
+| Prefill 65,280 tok (cool 2-size run) | 1,024.2 tok/s | 1,024.3 tok/s | +0.0% |
+| Decode, 64 greedy tokens (cool run) | 36.42 tok/s | **39.10 tok/s** | **+7.4%** |
+| Natural 4K-context decode, 128 tok (3 interleaved pairs, mean) | 23.42 tok/s (5,465 ms) | **24.60 tok/s** (5,202 ms) | **+5.0%** |
+| Short 256-tok prompt decode, 128 tok | 29.36 tok/s | **31.29 tok/s** | **+6.6%** |
+| Logit parity vs static 6 (160 positions) | — | top-1 100%, KL 0.00000, max|diff| 0.000 | bit-identical |
+
+Note: running all 5 prefill sizes back-to-back drives the card to ~82 C / 1200 MHz and can drop
+the last 65K row to 790-890 tok/s regardless of thread count; the cool-state 65K comparison above
+isolates the code change from that thermal throttle.
+
+Opt-in quality/speed tradeoff (not default): `NCX_CPU_INT8=1` enables int8-activation AVX2 CPU
+expert kernels, lifting natural-4K decode to ~35.1 tok/s (+26% vs static 6) but changing 77% of
+greedy tokens over 128 steps (23.4% agreement, first divergence at token 28); first 30 tokens
+match. `NCX_CPU_QCLIP` clipping did not improve agreement (23-25%).
+
+Raw: `bench/results/2026-12-26-nemochonk-compact-v100/bench-final.json`,
+`bench-dyn-full.json`, `bench-t6.json`, `bench-t8.json`, `build-nemochonk/run_4k_ab.out`.
+
 ## Correctness
 
 - `nc_unit_test.exe` (sm_70): **ALL UNIT TESTS: PASS** on the V100.

@@ -204,6 +204,7 @@ struct NcxCpuExpertPool::Impl {
     RowsDotFn dot = rows_dot_scalar;
     const char* isa_name = "scalar";
     int nthreads = 1;
+    std::atomic<int> active_workers{1};
     int spin_us = 200;
     int items_per_thread = 4;  // row-split layout: target items per thread per phase (env NCX_CPU_ITEMS)
     std::vector<std::thread> workers;
@@ -346,9 +347,19 @@ struct NcxCpuExpertPool::Impl {
         }
     }
 
-    void worker_main() {
+    void worker_main(int wid) {
         uint32_t seen = wake_gen.load(std::memory_order_acquire);
         for (;;) {
+            // V100 fork: workers beyond the active count sleep immediately (no spin), so shrinking
+            // the pool during prefill costs zero CPU while decode can wake all workers instantly.
+            if (wid >= active_workers.load(std::memory_order_acquire)) {
+                sleepers.fetch_add(1, std::memory_order_seq_cst);
+                if (wake_gen.load(std::memory_order_seq_cst) == seen && !stop.load(std::memory_order_seq_cst))
+                    wake_gen.wait(seen, std::memory_order_seq_cst);
+                sleepers.fetch_sub(1, std::memory_order_seq_cst);
+                seen = wake_gen.load(std::memory_order_acquire);
+                continue;
+            }
             // spin, then sleep on wake_gen
             auto t0 = std::chrono::steady_clock::now();
             uint32_t g = seen;
@@ -356,6 +367,7 @@ struct NcxCpuExpertPool::Impl {
                 if (stop.load(std::memory_order_acquire)) return;
                 g = wake_gen.load(std::memory_order_acquire);
                 if (g != seen) break;
+                if (wid >= active_workers.load(std::memory_order_acquire)) break;
                 if ((it & 63) == 63 &&
                     std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us)) {
                     sleepers.fetch_add(1, std::memory_order_seq_cst);
@@ -368,7 +380,7 @@ struct NcxCpuExpertPool::Impl {
                 NCX_CPU_PAUSE();
             }
             seen = g;
-            work();
+            if (wid < active_workers.load(std::memory_order_acquire)) work();
         }
     }
 
@@ -385,6 +397,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     Impl& I = *p_;
     I.T.build(e8p);
     I.nthreads = std::max(1, threads);
+    I.active_workers.store(I.nthreads, std::memory_order_relaxed);
     if (const char* s = std::getenv("NCX_CPU_SPIN_US")) I.spin_us = std::max(0, std::atoi(s));
     if (const char* s = std::getenv("NCX_CPU_ITEMS")) I.items_per_thread = std::max(1, std::atoi(s));
     const char* force = std::getenv("NCX_CPU_ISA");
@@ -393,7 +406,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     }
     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
-    for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I] { I.worker_main(); });
+    for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I, i] { I.worker_main(i); });
 }
 
 NcxCpuExpertPool::~NcxCpuExpertPool() {
@@ -406,6 +419,14 @@ NcxCpuExpertPool::~NcxCpuExpertPool() {
 }
 
 int NcxCpuExpertPool::threads() const { return p_->nthreads; }
+void NcxCpuExpertPool::set_active(int n) {
+    Impl& I = *p_;
+    const int v = std::max(1, std::min(I.nthreads, n));
+    if (I.active_workers.exchange(v, std::memory_order_acq_rel) == v) return;
+    I.wake_gen.fetch_add(1, std::memory_order_seq_cst);
+    if (I.sleepers.load(std::memory_order_seq_cst) > 0) I.wake_gen.notify_all();
+}
+int NcxCpuExpertPool::active() const { return p_->active_workers.load(std::memory_order_acquire); }
 const char* NcxCpuExpertPool::isa() const { return p_->isa_name; }
 
 bool NcxCpuExpertPool::force_isa(const char* name) {

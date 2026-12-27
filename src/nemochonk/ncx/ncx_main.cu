@@ -827,6 +827,9 @@ struct Engine {
     std::vector<char> promo_pending;
     std::vector<uint64_t> slot_promo_gen;
     uint64_t promo_gen = 1;
+    // V100 fork: dynamic CPU-expert worker count (fewer during prefill to leave cores for PCIe read-ahead,
+    // full count during decode where CPU misses dominate latency).
+    int cpu_threads_prefill = 0;
     bool pool_fuse = std::getenv("NCX_POOL_FUSE") == nullptr || std::atoi(std::getenv("NCX_POOL_FUSE")) != 0;
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
@@ -2842,9 +2845,14 @@ void Engine::setup_experts() {
     for (int i = 0; i < 2; ++i) { CK(cudaEventCreateWithFlags(&ev_cp[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming)); }
     {
         int thr = cpu_threads;
+        const unsigned hc_all = std::thread::hardware_concurrency();
         if (thr < 0) {
-            const unsigned hc = std::thread::hardware_concurrency();
+            const unsigned hc = hc_all;
             thr = (hc >= 8) ? (int)std::min<unsigned>(16, std::max(4u, hc / 2)) : 0;
+            // V100 fork: Volta's Gen3 x16 link leaves CPU experts as the decode bottleneck; spawn
+            // two more workers than the prefill budget and activate them only for decode.
+            if (arch.cls == ncx::ArchClass::VOLTA && hc >= 8)
+                thr = std::min<int>(16, std::max<int>(4, thr + 2));
         }
         if (cpu_threads < 0 && thr == 0 && acfg.cpu_on_pool_frac > 0 && (double)tier.nslots < acfg.cpu_on_pool_frac * (double)total_experts) thr = (int)std::min<unsigned>(8, std::max(1u, std::thread::hardware_concurrency()));  // sp-fleet: Turing with a small pool
         const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
@@ -2942,6 +2950,11 @@ void Engine::setup_experts() {
         if (cpu_env) thr = std::atoi(cpu_env);
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
+            cpu_threads_prefill = thr;
+            if (cpu_threads < 0 && !cpu_env && arch.cls == ncx::ArchClass::VOLTA)
+                cpu_threads_prefill = std::max(1, thr - 2);
+            if (const char* v = std::getenv("NCX_CPU_THREADS_PREFILL"))
+                cpu_threads_prefill = std::max(1, std::min(thr, std::atoi(v)));
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
             h_lat.assign(cpu_t * LAT, 0);
@@ -3424,6 +3437,7 @@ bool Engine::ensure_kv_for(int tokens) {
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
 int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     if (pp_on) return pp_T;
+    if (cpool) cpool->set_active(cpu_threads_prefill > 0 ? cpu_threads_prefill : cpool->threads());
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     if (kv_elastic && pos + n_tokens <= max_ctx) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
@@ -3704,6 +3718,8 @@ void Engine::pp_end() {
                  pf_gib, pf_s, pf_s > 0 ? pf_gib / pf_s : 0.0, pf_s > 0 ? pf_gib * 1.073741824 / pf_s : 0.0, (long)tier.misses - pp_miss0);
     pp_ev.clear();
     vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+
+
 }
 
 bool Engine::ensure_stage() {
@@ -5082,7 +5098,8 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 }
 
 void Engine::forward(const int* ids, int T) {
-    if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
+    if (pp_on && T <= 8) pp_end();
+    if (cpool) cpool->set_active(T <= 8 ? cpool->threads() : (cpu_threads_prefill > 0 ? cpu_threads_prefill : cpool->threads()));  // decode steps / verify windows run on the captured graphs of the small scratch
     ++promo_gen;
     if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits (pp_on=%d Tcap=%d Tmax=%d max_ctx=%d)\n", T, pos, pp_on ? 1 : 0, Tcap, Tmax, max_ctx); std::fflush(stderr); std::exit(4); }
     const double th_fwd0 = now_s();
