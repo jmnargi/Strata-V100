@@ -1,0 +1,18 @@
+{
+  "case": "s8_k5",
+  "dflash": true,
+  "draft_n": 5,
+  "streams": 8,
+  "prompt_tokens": 512,
+  "max_tokens": 64,
+  "boot_s": 9.69,
+  "wall_s": 8.25,
+  "ttft_s": 6.427,
+  "decode_s": 1.988,
+  "in_tokens": 4120,
+  "out_tokens": 512,
+  "decode_tok_s_per_stream": 32.19,
+  "repeat_ttft_s": [],
+  "agg_decode_tok_s": 257.48,
+  "gpu_temp_c": 45
+}

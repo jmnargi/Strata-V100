@@ -134,6 +134,11 @@ and lifts decode with only ~2.5% prefill cost. In `llama-server` (multi-slot sch
 neutral for decode (32.77 vs 32.72 tok/s) and cost +1.15 s TTFT with DFlash-2, so it remains an
 optional passthrough (`-b 16384`) rather than a default.
 
+Coalesced store experiment (`ab_dequant.csv`, cooled): swapping `il=tid/8, ib=tid%8` →
+`il=tid%4, ib=tid/4` in `dequantize_iq3_s/iq3_xxs` for 16-byte contiguous thread stores gave
+**no gain** (1143.73 → 1141.07 tok/s at `-ub 3072`; 1260.87 → 1259.04 at `-ub 4096`;
+decode-only 33.32 → 33.31). Reverted — dequant is lookup/instruction-bound, not store-bound.
+
 ### 4.3 262k context allocation smoke test (`ctx=262144`, `pp=4096`, `tg=32`, `chunk=2048`, bf16 KV)
 
 - Prefill **1398.02 tok/s**, decode **17.36 tok/s**, GPU 40 °C, **rc=0**.
@@ -206,6 +211,14 @@ Concurrency-aware draft width (4 / 5 / 3 by stream bucket, with `n_min=2/1`) is 
 
 Volta `mul_mat_vec_q` warp-count tuning (`STRATA_MMVQ_GENERIC_NWARPS` 1/2/4/8, decode-only
 128 tokens): 33.62 / 34.01 / 33.50 / 29.84 tok/s — ≤1.5% difference, upstream 4 warps kept.
+
+8-stream concurrency (`s8.log`, 16k bf16, 512-token prompts, 64 outputs each):
+
+| Case | DFlash-2 | Slots | TTFT (s) | Aggregate tok/s |
+| --- | --- | ---: | ---: | ---: |
+| `s8_base` | no | 4 | 6.52 | 164.10 |
+| **`s8_k5`** | **K=5** | 4 | **6.43** | **257.48** (+57% vs base, 2.03× 4-stream) |
+| `s8_k3_np8` | K=3 | 8 | 6.39 | 165.77 (narrow draft + 8 slots much worse) |
 
 ---
 

@@ -119,6 +119,7 @@ def run_case(exe, model, port, args, prompt_tokens, streams, max_tokens, pause):
             with concurrent.futures.ThreadPoolExecutor(max_workers=streams) as ex:
                 futs = [ex.submit(stream_chat, f"http://127.0.0.1:{port}/v1/chat/completions", payload)
                         for _ in range(streams)]
+                results = [f.result() for f in futs]
         repeat_ttft = []
         for _ in range(max(0, getattr(args, "repeat", 1) - 1)):
             r2 = stream_chat(f"http://127.0.0.1:{port}/v1/chat/completions", payload)
