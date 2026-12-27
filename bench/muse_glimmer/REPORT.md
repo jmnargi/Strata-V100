@@ -134,10 +134,16 @@ and lifts decode with only ~2.5% prefill cost. In `llama-server` (multi-slot sch
 neutral for decode (32.77 vs 32.72 tok/s) and cost +1.15 s TTFT with DFlash-2, so it remains an
 optional passthrough (`-b 16384`) rather than a default.
 
-Coalesced store experiment (`ab_dequant.csv`, cooled): swapping `il=tid/8, ib=tid%8` →
-`il=tid%4, ib=tid/4` in `dequantize_iq3_s/iq3_xxs` for 16-byte contiguous thread stores gave
-**no gain** (1143.73 → 1141.07 tok/s at `-ub 3072`; 1260.87 → 1259.04 at `-ub 4096`;
-decode-only 33.32 → 33.31). Reverted — dequant is lookup/instruction-bound, not store-bound.
+Volta GEMV launch geometry (cooled `ab_mmvrp.csv`, `calc_rows_per_block` for `ncols_dst=1`
+GENERIC 1→2 rows/block, compiled into `patches/muse-glimmer-v100-llamacpp.patch`):
+decode-only **33.09 → 35.19 tok/s (+6.3%)**, mixed prefill+decode **25.54 → 26.76 (+4.8%)**,
+prefill unchanged (1085.74 → 1085.04 tok/s). 4 rows/block gave 35.06 (no extra gain).
+Two rows per block reuses the quantized activation `q8_1` load across two output rows and
+halves grid-launch work. Cross-binary parity verified (`check_hash.log`, `pp=1024, tg=32`):
+identical FNV greedy token hash `14650fb0739d0383` for 1-row vs 2-row kernels, decode
+**32.43 → 34.36 tok/s (+6.0%)**. In `llama-server` with DFlash-2 K=5 this was neutral
+(66.18 vs 66.33 tok/s), so the gain applies mainly to non-speculative/base decode;
+the `dequantize.cuh` coalescing attempt (below) gave no gain and was reverted.
 
 ### 4.3 262k context allocation smoke test (`ctx=262144`, `pp=4096`, `tg=32`, `chunk=2048`, bf16 KV)
 

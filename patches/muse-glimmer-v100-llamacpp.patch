@@ -568,3 +568,15 @@ new file mode 100644
 +bool llama_ui_use_gzip() {
 +    return @USE_GZIP@;
 +}
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -564,7 +564,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10) {
+         switch (ncols_dst) {
+             case 1:
+-                return small_k ? nwarps : 1;
++                return small_k ? nwarps : 2; // Strata-V100: 2 rows/block for ncols_dst=1
+             case 2:
+             case 3:
+             case 4:

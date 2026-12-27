@@ -312,6 +312,12 @@ int run_benchmark(const MuseOptions & o) {
         llama_sampler_free(smpl);
     }
 
+    uint64_t tokens_hash = 1469598103934665603ULL;
+    for (size_t i = 0; i < greedy_ref.size(); ++i) {
+        tokens_hash ^= (uint64_t) greedy_ref[i];
+        tokens_hash *= 1099511628211ULL;
+    }
+
     const int reps = std::max(1, o.bench_rep);
     const double pp_rate = pp_s > 0 ? (double) pp * reps / pp_s : 0.0;
     const double tg_rate = tg_s > 0 ? (double) tg * reps / tg_s : 0.0;
@@ -319,12 +325,13 @@ int run_benchmark(const MuseOptions & o) {
 
     std::printf("STRATA_MUSE_BENCH model=%s ctx=%u kv=%s kv_swa=%s ngl=%d fa=%d chunk=%d pp=%d tg=%d rep=%d "
                 "pp_tok_s=%.2f pp_ms=%.2f tg_tok_s=%.2f tg_ms_per_tok=%.3f "
-                "state_bytes=%zu save_s=%.4f restore_s=%.4f deterministic=%d\n",
+                "state_bytes=%zu save_s=%.4f restore_s=%.4f deterministic=%d tokens_hash=%llx\n",
             o.model.c_str(), o.ctx, o.kv.c_str(),
             o.kv_swa.empty() ? o.kv.c_str() : o.kv_swa.c_str(),
             o.ngl, o.flash_attn ? 1 : 0, o.bench_chunk, pp, tg, reps,
             pp_rate, pp_s * 1000.0 / reps, tg_rate, ms_tok,
-            state_bytes, save_s / reps, restore_s / reps, state_ok ? 1 : 0);
+            state_bytes, save_s / reps, restore_s / reps, state_ok ? 1 : 0,
+            (unsigned long long) tokens_hash);
 
     if (o.bench_perf) {
         llama_perf_context_print(ctx);
