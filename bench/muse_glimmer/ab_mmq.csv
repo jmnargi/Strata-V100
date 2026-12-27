@@ -1,0 +1,3 @@
+variant,name,ctx,kv,pp,tg,chunk,rc,gpu_temp_c,pp_tok_s,tg_tok_s
+baseline,pp4096-c1024,8192,bf16,4096,32,1024,0,41,1076.86,21.64
+force_mmq,pp4096-c1024,8192,bf16,4096,32,1024,0,43,601.58,16.17
