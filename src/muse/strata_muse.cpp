@@ -55,12 +55,13 @@ struct MuseOptions {
     std::string kv_swa;
     int ngl = 99;
     int host_kv_gb = 8;
-    int n_parallel = 1;
+    int n_parallel = 0; // 0 = llama-server auto (4 slots, kv_unified); also selects DFlash-2 width
     int draft_n = 0; // 0 = concurrency-aware dynamic width (ported from 1CatRT #1954)
     int n_ubatch = 0; // 0 = V100 adaptive (3072 for ≤32k or quantized KV; 1024 for 262k bf16)
     bool flash_attn = true;
     int bench_pp = 0;
     int bench_tg = 0;
+    int bench_batch = 0; // logical n_batch override (0 = bench_chunk)
     int bench_chunk = 2048;
     int bench_rep = 1;
     bool bench_prefix_reuse = false;
@@ -112,6 +113,7 @@ MuseOptions parse_options(int argc, char ** argv, std::vector<char *> & server_a
         } else if (take_int(argc, argv, i, "--n-ubatch", o.n_ubatch)) {
         } else if (take_int(argc, argv, i, "--bench-pp", o.bench_pp)) {
         } else if (take_int(argc, argv, i, "--bench-tg", o.bench_tg)) {
+        } else if (take_int(argc, argv, i, "--bench-batch", o.bench_batch)) {
         } else if (take_int(argc, argv, i, "--bench-chunk", o.bench_chunk)) {
         } else if (take_int(argc, argv, i, "--bench-rep", o.bench_rep)) {
         } else if (std::strcmp(argv[i], "--bench-prefix-reuse") == 0) {
@@ -167,8 +169,8 @@ int run_benchmark(const MuseOptions & o) {
 
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = o.ctx;
-    cp.n_batch         = (uint32_t) std::min(o.bench_chunk, (int) o.ctx);
-    cp.n_ubatch        = cp.n_batch;
+    cp.n_batch         = (uint32_t) std::min(o.bench_batch > 0 ? o.bench_batch : o.bench_chunk, (int) o.ctx);
+    cp.n_ubatch        = (uint32_t) std::min(o.bench_chunk, (int) o.ctx);
     cp.n_seq_max       = 1;
     cp.n_threads       = 8;
     cp.n_threads_batch = 8;
@@ -216,8 +218,9 @@ int run_benchmark(const MuseOptions & o) {
         llama_memory_clear(llama_get_memory(ctx), true);
 
         auto t0 = clock_t::now();
-        for (int pos = 0; pos < pp; pos += o.bench_chunk) {
-            const int n = std::min(o.bench_chunk, pp - pos);
+        const int step = o.bench_batch > 0 ? o.bench_batch : o.bench_chunk;
+        for (int pos = 0; pos < pp; pos += step) {
+            const int n = std::min(step, pp - pos);
             llama_batch b = llama_batch_get_one(&toks[pos], n);
             if (llama_decode(ctx, b) != 0) {
                 std::fprintf(stderr, "strata-muse: prefill decode failed at %d\n", pos);
@@ -377,6 +380,10 @@ int main(int argc, char ** argv) {
     const int ubatch = o.n_ubatch > 0 ? o.n_ubatch
                      : (!qkv && (o.ctx >= 131072 || draft)) ? 1024
                      : (draft ? 2048 : 3072);
+    if (o.n_parallel > 0) {
+        add2("-np", std::to_string(o.n_parallel));
+        if (o.n_parallel > 1) server_argv.push_back(const_cast<char *>("-kvu"));
+    }
     add2("-c", std::to_string(o.ctx));
     add2("-ub", std::to_string(ubatch));
     add2("-ngl", std::to_string(o.ngl));
@@ -391,14 +398,16 @@ int main(int argc, char ** argv) {
     if (o.host_kv_gb > 0) add2("--cache-ram", std::to_string(o.host_kv_gb * 1024));
     if (!o.mmproj.empty()) add2("--mmproj", o.mmproj);
     if (!o.dflash.empty()) {
-        // Concurrency-aware DFlash-2 width (1CatRT #1954): narrow the draft as parallel
-        // streams grow so draft KV stays inside the 16 GiB V100 budget.
+        // V100 measured DFlash-2 width: K=4 (n_min=2) best for 1-2 streams (67.96 tok/s),
+        // K=5 best at 4 streams (126.82 tok/s agg), narrower for >=9 streams.
+        const int slots = o.n_parallel > 0 ? o.n_parallel : 4;
         const int width = o.draft_n > 0 ? o.draft_n
-                        : (o.n_parallel <= 4 ? 7 : (o.n_parallel <= 8 ? 4 : 3));
+                        : (slots <= 2 ? 4 : (slots <= 8 ? 5 : 3));
         add2("--model-draft", o.dflash);
         server_argv.push_back(const_cast<char *>("--spec-type"));
         server_argv.push_back(const_cast<char *>("draft-dflash"));
         add2("--spec-draft-n-max", std::to_string(width));
+        add2("--spec-draft-n-min", std::to_string(width >= 4 ? 2 : 1));
         add2("-ngld", "99");
     }
 

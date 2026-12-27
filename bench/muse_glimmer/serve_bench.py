@@ -119,7 +119,10 @@ def run_case(exe, model, port, args, prompt_tokens, streams, max_tokens, pause):
             with concurrent.futures.ThreadPoolExecutor(max_workers=streams) as ex:
                 futs = [ex.submit(stream_chat, f"http://127.0.0.1:{port}/v1/chat/completions", payload)
                         for _ in range(streams)]
-                results = [f.result() for f in futs]
+        repeat_ttft = []
+        for _ in range(max(0, getattr(args, "repeat", 1) - 1)):
+            r2 = stream_chat(f"http://127.0.0.1:{port}/v1/chat/completions", payload)
+            repeat_ttft.append(round(r2[0], 3))
         wall = time.time() - t0
         ttft = max(r[0] for r in results)
         decode_s = max(r[1] for r in results)
@@ -128,13 +131,14 @@ def run_case(exe, model, port, args, prompt_tokens, streams, max_tokens, pause):
         decode_rate = (out_toks / streams) / decode_s if decode_s > 0 else 0.0
         print(f"  RESULT boot={boot:.1f}s wall={wall:.2f}s ttft={ttft:.2f}s decode_s={decode_s:.2f}s "
               f"in={in_toks} out={out_toks} decode_tok_s_per_stream={decode_rate:.2f} "
-              f"agg_decode_tok_s={out_toks / decode_s if decode_s > 0 else 0:.2f} temp={gpu_temp()}C",
+              f"agg_decode_tok_s={out_toks / decode_s if decode_s > 0 else 0:.2f} repeat_ttft={repeat_ttft} temp={gpu_temp()}C",
               flush=True)
         return dict(case=args.name, dflash=bool(args.dflash), draft_n=args.draft_n if args.dflash else 0,
                     streams=streams, prompt_tokens=prompt_tokens, max_tokens=max_tokens,
                     boot_s=round(boot, 2), wall_s=round(wall, 2), ttft_s=round(ttft, 3),
                     decode_s=round(decode_s, 3), in_tokens=in_toks, out_tokens=out_toks,
                     decode_tok_s_per_stream=round(decode_rate, 2),
+                    repeat_ttft_s=repeat_ttft,
                     agg_decode_tok_s=round(out_toks / decode_s, 2) if decode_s > 0 else 0,
                     gpu_temp_c=gpu_temp())
     finally:
@@ -163,6 +167,7 @@ def main():
     ap.add_argument("--extra", default="", help="space-separated extra flags e.g. '-np 1'")
     ap.add_argument("--prompt-tokens", type=int, default=512)
     ap.add_argument("--max-tokens", type=int, default=64)
+    ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--streams", type=int, default=1)
     ap.add_argument("--pause", type=int, default=120)
     ap.add_argument("--log", default="bench/muse_glimmer/serve.log")

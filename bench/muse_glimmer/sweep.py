@@ -38,6 +38,8 @@ def run_one(exe, model, cfg, timeout):
         "--bench-chunk", str(cfg.get("chunk", 2048)),
         "--bench-rep", str(cfg.get("rep", 1)),
     ]
+    if cfg.get("batch"):
+        cmd += ["--bench-batch", str(cfg["batch"])]
     if cfg.get("kv_swa"):
         cmd += ["--kv-swa", cfg["kv_swa"]]
     if not cfg.get("fa", True):
@@ -72,7 +74,7 @@ def main():
     ap.add_argument("--pause", type=int, default=120,
                     help="seconds to let the V100 cool down between runs (default 120)")
     ap.add_argument("--preset", default="quick",
-                    choices=["quick", "full", "context", "hostkv", "env", "kv", "combo", "final16k", "chunk"])
+                    choices=["quick", "full", "context", "hostkv", "env", "kv", "combo", "final16k", "chunk", "batch"])
     args = ap.parse_args()
 
     if args.preset == "quick":
@@ -150,6 +152,13 @@ def main():
             dict(name="bf16-16k-c3072", ctx=16640, kv="bf16", pp=16384, tg=64, chunk=3072),
             dict(name="bf16-16k-c4096", ctx=16640, kv="bf16", pp=16384, tg=64, chunk=4096),
             dict(name="q8_0-16k-c4096", ctx=16640, kv="q8_0", pp=16384, tg=64, chunk=4096),
+        ]
+    elif args.preset == "batch":
+        configs = [
+            dict(name="ub3072-b3072",  ctx=16640, kv="bf16", pp=16384, tg=64, chunk=3072),
+            dict(name="ub3072-b16384", ctx=16640, kv="bf16", pp=16384, tg=64, chunk=3072, batch=16384),
+            dict(name="ub4096-b4096",  ctx=16640, kv="bf16", pp=16384, tg=64, chunk=4096),
+            dict(name="ub4096-b16384", ctx=16640, kv="bf16", pp=16384, tg=64, chunk=4096, batch=16384),
         ]
     else:  # full
         configs = []

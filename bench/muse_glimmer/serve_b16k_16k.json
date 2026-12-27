@@ -1,0 +1,17 @@
+{
+  "case": "b16k_16k",
+  "dflash": false,
+  "draft_n": 0,
+  "streams": 1,
+  "prompt_tokens": 8192,
+  "max_tokens": 64,
+  "boot_s": 7.68,
+  "wall_s": 7.94,
+  "ttft_s": 5.989,
+  "decode_s": 1.953,
+  "in_tokens": 5960,
+  "out_tokens": 64,
+  "decode_tok_s_per_stream": 32.77,
+  "agg_decode_tok_s": 32.77,
+  "gpu_temp_c": 57
+}

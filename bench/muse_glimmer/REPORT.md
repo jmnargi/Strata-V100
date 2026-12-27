@@ -120,6 +120,20 @@ at `pp=4096, chunk=1024` — much slower on Volta, so the dequant+HMMA path is k
 decode — neutral. Decode-only (`pp=0, tg=64`) is 33.28–33.35 tok/s with or without `--no-pinned`;
 the `--no-pinned` gain appears only in mixed prefill+decode runs via host compute-buffer layout.
 
+Logical batch vs physical ubatch (cooled `results_batch.csv`, `ctx=16640`, `pp=16384`, bf16):
+
+| `-ub` | `-b` (`--bench-batch`) | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 3072 | 3072 | **1130.32** | 24.18 |
+| 3072 | **16384** | 1101.90 | **30.27** (+25%) |
+| 4096 | 4096 | **1259.27** | 16.84 |
+| 4096 | **16384** | 1127.62 | **29.97** (+78%) |
+
+In the C API benchmark, `n_batch > n_ubatch` changes decode CUDA-graph/compute-buffer geometry
+and lifts decode with only ~2.5% prefill cost. In `llama-server` (multi-slot scheduler) it was
+neutral for decode (32.77 vs 32.72 tok/s) and cost +1.15 s TTFT with DFlash-2, so it remains an
+optional passthrough (`-b 16384`) rather than a default.
+
 ### 4.3 262k context allocation smoke test (`ctx=262144`, `pp=4096`, `tg=32`, `chunk=2048`, bf16 KV)
 
 - Prefill **1398.02 tok/s**, decode **17.36 tok/s**, GPU 40 °C, **rc=0**.
@@ -172,13 +186,33 @@ Second cooled round (`serve_ab2.log` / `adaptive.log`, 16k bf16, `-np 1` or adap
 | `dflash_n15` | 1024 | K=15 | 8.14 | 63.40 | ≈ K=7 |
 | `ngram_dflash` | 1024 | K=7 + ngram-mod(16) | 8.07 | 45.18 | chaining slower on V100 |
 
-DFlash-2 `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (1.88 GB) gives **~2× decode** on one stream and
-**+38% aggregate** at 4 streams; **K=7 is optimal** on this V100/workload. Boot +1.9 s, TTFT +1.1 s
-(draft load). Concurrency-aware draft width (7 / 4 / 3 by stream bucket) is wired from 1CatRT #1954.
+Third cooled round (`dflash_sweep.log` / `dflash_sweep2.log`, 16k bf16, adaptive `-ub 1024`):
+
+| Case | DFlash-2 | Streams | TTFT (s) | Decode tok/s | Finding |
+| --- | --- | ---: | ---: | ---: | --- |
+| `k7_nopin` | K=7 + `--no-pinned` | 1 | 8.18 | 56.70 | `--no-pinned` hurts DFlash-2 |
+| `k7_nmin3` | K=7, n_min=3 | 1 | 8.09 | 59.21 | ≈ default |
+| **`k4_nmin2`** | **K=4, n_min=2** | 1 | 8.04 | **67.96** | **best single-stream** |
+| `k5_nmin2` | K=5, n_min=2 | 1 | 8.06 | 66.36 | close second |
+| `k3_nmin1` | K=3, n_min=1 | 1 | 8.02 | 58.58 | too narrow |
+| `k7_psplit03` / `k7_pmin01` | K=7 + p_min/p_split | 1 | 8.14 / 8.07 | 59.18 / 59.39 | neutral |
+| **`k5_s4`** | **K=5, n_min=2** | 4 | **5.84** | **126.82 agg** | **best 4-stream** |
+| `k5_ub2048` | K=5, `-ub 2048` | 1 | — | — | OOM/crash during request |
+
+DFlash-2 `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (1.88 GB) gives **~2× decode** on one stream.
+Narrower drafts (K=4–5, `n_min=2`) beat K=7 on V100 by **+5–15%**: K=4 reaches **67.96 tok/s**
+single-stream, K=5 reaches **126.82 tok/s** aggregate at 4 streams; K=3 and K=10/15 are worse.
+Concurrency-aware draft width (4 / 5 / 3 by stream bucket, with `n_min=2/1`) is now the default.
+
+Volta `mul_mat_vec_q` warp-count tuning (`STRATA_MMVQ_GENERIC_NWARPS` 1/2/4/8, decode-only
+128 tokens): 33.62 / 34.01 / 33.50 / 29.84 tok/s — ≤1.5% difference, upstream 4 warps kept.
 
 ---
 
 ## 6. Host-RAM KV offload (64 GB sysRAM) & concurrency reality
+
+Server-side `-cram` prompt cache (`serve_final_16k_repeat.json`): repeating an identical
+5,960-token prompt in one session cut TTFT from **6.23 s → 0.23 s (27.1×)** using `--host-kv-gb 8`.
 
 Multiple *active* 262k contexts cannot fit in 16 GB VRAM simultaneously (one already uses 15.36 GiB).
 Host RAM is used in two ways:
@@ -235,13 +269,15 @@ like 1CatRT's `TieredKvShared`; true active host paging would be the next engine
 - **Fastest prefill (16k ctx, adaptive `-ub 3072`):**
   `strata-muse --model <IQ3_S.gguf> --ctx 16384 --kv bf16` → 1139 tok/s at 16k prefill,
   TTFT 6.23 s in serving (−11% vs `-ub 1024`); benchmark peak 1260 tok/s at `-ub 4096`.
-- **Best decode / serving throughput (DFlash-2 K=7, adaptive `-ub 1024`):**
+- **Best decode / serving throughput (DFlash-2 adaptive K=5 for 4 slots, `-ub 1024`):**
   ```
-  strata-muse --model <IQ3_S.gguf> --dflash <dflash-Q4_K.gguf> --draft-n 7 \
-    --ctx 16384 --kv bf16 --no-pinned --host-kv-gb 16
+  strata-muse --model <IQ3_S.gguf> --dflash <dflash-Q4_K.gguf> \
+    --ctx 16384 --kv bf16 --host-kv-gb 16
   ```
-  DFlash-2 ≈ 59–64 tok/s single stream, 120 tok/s at 4 streams; `--no-pinned` adds ~24% to
-  base decode in mixed prefill+decode at ~5–15% prefill cost.
+  K=5 (`--spec-draft-n-min 2`) → **66.3 tok/s** single stream, **126.8 tok/s** at 4 streams.
+  For best single-stream decode add `--draft-n 4` (K=4, `n_min=2`) → **68.0 tok/s**;
+  `--n-parallel 1` alone was slower (61.2 tok/s) than the 4-slot unified KV pool.
+  `--no-pinned` helps base decode but **hurts DFlash-2** (56.7 vs 59.2 tok/s) — don't combine.
 - **262k with more prefill headroom (q8_0 KV, adaptive `-ub 3072`):**
   `--kv q8_0` halves global KV (1.63 GiB at 262k), freeing ~1.6 GiB for a 3× larger ubatch →
   TTFT 6.24 s at 6k prompt (vs 7.03 s bf16/1024) and 1240 tok/s prefill at 16k.
@@ -253,4 +289,4 @@ like 1CatRT's `TieredKvShared`; true active host paging would be the next engine
 `serve_base_s1.json`, `serve_dflash_s1.json`, `serve_base_s4.json`, `serve_dflash_s4.json`,
 `serve_np1.json`, `serve_dflash_n10.json`, `serve_dflash_n15.json`, `serve_ngram.json`,
 `serve_adaptive_16k.json`, `serve_adaptive_16k_dflash.json`, `serve_adaptive_262k_bf16.json`,
-`serve_adaptive_262k_q8.json`, and the corresponding `.log` / `.sqlite` files in `bench/muse_glimmer/`.
+`serve_adaptive_262k_q8.json`, `serve_final_*.json`, and the corresponding `.log` / `.sqlite` files in `bench/muse_glimmer/`.

@@ -1,0 +1,20 @@
+{
+  "case": "final_16k_repeat",
+  "dflash": false,
+  "draft_n": 0,
+  "streams": 1,
+  "prompt_tokens": 8192,
+  "max_tokens": 64,
+  "boot_s": 7.67,
+  "wall_s": 10.37,
+  "ttft_s": 6.228,
+  "decode_s": 1.955,
+  "in_tokens": 5960,
+  "out_tokens": 64,
+  "decode_tok_s_per_stream": 32.73,
+  "repeat_ttft_s": [
+    0.23
+  ],
+  "agg_decode_tok_s": 32.73,
+  "gpu_temp_c": 51
+}
