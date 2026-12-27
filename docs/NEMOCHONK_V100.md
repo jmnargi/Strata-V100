@@ -164,6 +164,13 @@ natural 4K, +6.6% on short-prompt decode, with prefill unchanged. Override with
 `NCX_CPU_THREADS_PREFILL`; `--cpu-experts N` fixes a static count. `NCX_CPU_INT8=1` is a separate
 opt-in (~+26% decode, 23% greedy token agreement over 128 tokens) and is not default.
 
+Optional CPU-expert activation quantisation: `NCX_CPU_ACT16=1` enables AVX2 int16-activation
+`vpmaddwd` kernels (~1e-5 per-expert rel error, +3.8% 64-token decode, +11% natural 4K decode,
++18% short decode) and supersedes `NCX_CPU_INT8=1` (same speed, ~6e-3 error). Both are opt-in
+because greedy 128-token agreement with float is 30/128 (first divergence token 28).
+`NCX_CPU_THREADS_DECODE` overrides the decode active-worker count independently of
+`NCX_CPU_THREADS_PREFILL`.
+
 Correctness on the V100:
 - `17*23` chat (`<s>[MODEL_SETTINGS]{"reasoning_effort":"low"}[/MODEL_SETTINGS][INST]What is
   17*23? Answer with just the number.[/INST]`, greedy): `[THINK]...[/THINK]391` on Compact

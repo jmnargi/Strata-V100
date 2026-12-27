@@ -830,6 +830,7 @@ struct Engine {
     // V100 fork: dynamic CPU-expert worker count (fewer during prefill to leave cores for PCIe read-ahead,
     // full count during decode where CPU misses dominate latency).
     int cpu_threads_prefill = 0;
+    int cpu_threads_decode = 0;
     bool pool_fuse = std::getenv("NCX_POOL_FUSE") == nullptr || std::atoi(std::getenv("NCX_POOL_FUSE")) != 0;
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
@@ -2955,6 +2956,9 @@ void Engine::setup_experts() {
                 cpu_threads_prefill = std::max(1, thr - 2);
             if (const char* v = std::getenv("NCX_CPU_THREADS_PREFILL"))
                 cpu_threads_prefill = std::max(1, std::min(thr, std::atoi(v)));
+            cpu_threads_decode = thr;
+            if (const char* v = std::getenv("NCX_CPU_THREADS_DECODE"))
+                cpu_threads_decode = std::max(1, std::min(thr, std::atoi(v)));
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
             h_lat.assign(cpu_t * LAT, 0);
@@ -5099,7 +5103,8 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 
 void Engine::forward(const int* ids, int T) {
     if (pp_on && T <= 8) pp_end();
-    if (cpool) cpool->set_active(T <= 8 ? cpool->threads() : (cpu_threads_prefill > 0 ? cpu_threads_prefill : cpool->threads()));  // decode steps / verify windows run on the captured graphs of the small scratch
+    if (cpool) cpool->set_active(T <= 8 ? (cpu_threads_decode > 0 ? cpu_threads_decode : cpool->threads())
+                                       : (cpu_threads_prefill > 0 ? cpu_threads_prefill : cpool->threads()));  // decode steps / verify windows run on the captured graphs of the small scratch
     ++promo_gen;
     if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits (pp_on=%d Tcap=%d Tmax=%d max_ctx=%d)\n", T, pos, pp_on ? 1 : 0, Tcap, Tmax, max_ctx); std::fflush(stderr); std::exit(4); }
     const double th_fwd0 = now_s();

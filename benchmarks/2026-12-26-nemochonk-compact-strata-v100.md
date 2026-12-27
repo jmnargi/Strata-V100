@@ -184,6 +184,41 @@ match. `NCX_CPU_QCLIP` clipping did not improve agreement (23-25%).
 Raw: `bench/results/2026-12-26-nemochonk-compact-v100/bench-final.json`,
 `bench-dyn-full.json`, `bench-t6.json`, `bench-t8.json`, `build-nemochonk/run_4k_ab.out`.
 
+### Follow-up: int16 activation AVX2 kernels (`NCX_CPU_ACT16=1`, opt-in)
+
+`ncx_cpu_expert_avx2i16.cpp` adds vpmaddwd kernels with int16 activations (per-64-block quantisation,
+~1e-5 relative error vs ~6e-3 for `NCX_CPU_INT8=1`); same QAct buffer layout, no AVX-512 needed.
+Verified against the float AVX2 kernels on synthetic DC_MX / DC_E8P / DC_S3 slabs: max relative
+error 8.1e-5 (MX), 4.0e-5 (E8P), 4.9e-5 (S3). Default off; `NCX_CPU_ACT16=0` is bit-identical to
+the float path, `NCX_CPU_ACT16=1` overrides `NCX_CPU_INT8`.
+
+| Workload (S4K-B, dynamic 6/8 threads) | Float activations (default) | `NCX_CPU_ACT16=1` | Change |
+| --- | ---: | ---: | ---: |
+| Prefill 8,192 tok | 681.9 tok/s | 681.1 tok/s | -0.1% |
+| Prefill 65,280 tok (cool run) | 1,028.5 tok/s | 983.5 tok/s | -4.4% (thermal) |
+| Decode, 64 greedy tokens | 38.00 tok/s | **39.46 tok/s** | **+3.8%** |
+| Natural 4K-context decode, 128 tok | 23.81 tok/s | **26.45 tok/s** | **+11.1%** |
+| Short 256-tok prompt decode, 32 tok | 25.28 tok/s | **29.89 tok/s** | **+18.2%** |
+
+Quality tradeoff (why it is opt-in): greedy 128-token agreement with float on the natural 4K prompt
+is 30/128 (23.4%), first divergence at token 28 — the same divergence point as `NCX_CPU_INT8=1`,
+despite 150x lower per-expert error; greedy decoding on this model is near-tie chaotic. Golden logits
+(prefill, no CPU-expert jobs) are bit-identical to float.
+
+`NCX_CPU_THREADS_DECODE` sets the active worker count on `T <= 8` steps independently of
+`NCX_CPU_THREADS_PREFILL`; 8-9 active decode workers beat 10-12 on the 6C/12T host.
+
+### DMTP5 speculative decode on S4K-B (`ncx spec2`, 3 chat prompts, `--ctx 8192`)
+
+| Policy | Plain | Spec | Identical to plain greedy |
+| --- | ---: | ---: | --- |
+| Static 6 threads, `--no-look` | 38.2 tok/s | 49.9 tok/s (x1.31) | 2/3 |
+| Dynamic 6/8 threads | 41.0 tok/s | **50.8 tok/s** (x1.24) | 2/3 |
+| Dynamic 6/8 threads, `--no-look` | 42.8 tok/s | **53.4 tok/s** (x1.25) | 1/3 |
+
+Not default on S4K-B: verify windows on the S4_K-repacked trunk are not bit-exact against plain
+greedy (1-2/3 prompts), whereas the unrepacked Compact trunk was 3/3 identical at +19%.
+
 ## Correctness
 
 - `nc_unit_test.exe` (sm_70): **ALL UNIT TESTS: PASS** on the V100.

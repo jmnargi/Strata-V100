@@ -230,14 +230,26 @@ struct NcxCpuExpertPool::Impl {
     // int8 activation mode (S2_E8P / S3_K kernels that take QAct)
     RowsDotQFn qdot = nullptr;
     bool use_q = false;
+    bool act16_mode = false;
     uint8_t s3perm[64] = {};     // S3_K activation order of the active int8 kernels
     struct QBuf {
         std::vector<int8_t> qn, qs, qm;
         std::vector<float> d, s;
-        void resize(size_t n) { qn.resize(n); qs.resize(n); qm.resize(n); d.resize(n / 64); s.resize(n / 64); }
-        QAct at(size_t off) const { return QAct{qn.data() + off, qs.data() + off, qm.data() + off, d.data() + off / 64, s.data() + off / 64}; }
+        bool i16 = false;
+        void resize(size_t n, bool is16 = false) {
+            i16 = is16;
+            const size_t nb = n * (is16 ? 2 : 1);
+            qn.resize(nb); qs.resize(nb); qm.resize(nb); d.resize(n / 64); s.resize(n / 64);
+        }
+        QAct at(size_t off) const {
+            const size_t ob = off * (i16 ? 2 : 1);
+            return QAct{qn.data() + ob, qs.data() + ob, qm.data() + ob, d.data() + off / 64, s.data() + off / 64};
+        }
         void quant(const float* x, int n, size_t off, const uint8_t* perm) {
-            quant_act(x, n, perm, qn.data() + off, qs.data() + off, qm.data() + off, d.data() + off / 64, s.data() + off / 64);
+            if (i16) quant_act16(x, n, perm, reinterpret_cast<int16_t*>(qn.data() + off * 2),
+                                 reinterpret_cast<int16_t*>(qs.data() + off * 2),
+                                 reinterpret_cast<int16_t*>(qm.data() + off * 2), d.data() + off / 64);
+            else quant_act(x, n, perm, qn.data() + off, qs.data() + off, qm.data() + off, d.data() + off / 64, s.data() + off / 64);
         }
     };
     QBuf q1, q2;                 // q1: [n][768] W1 inputs, q2: [n][4096] W2 inputs
@@ -404,7 +416,8 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     if (!(force && force_isa(force))) {
         if (!force_isa("avx512") && !force_isa("avx2") && !force_isa("avx1")) force_isa("scalar");
     }
-    if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
+    if (const char* s = std::getenv("NCX_CPU_ACT16")) set_act16(std::atoi(s) != 0);
+    else if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
     for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I, i] { I.worker_main(i); });
 }
@@ -446,9 +459,26 @@ bool NcxCpuExpertPool::force_isa(const char* name) {
     return false;
 }
 
+bool NcxCpuExpertPool::set_act16(bool on) {
+    Impl& I = *p_;
+    I.act16_mode = false;
+    I.use_q = false;
+    I.qdot = nullptr;
+    if (on && !std::strcmp(I.isa_name, "avx2")) {
+        I.qdot = rows_dot_q16_avx2;
+        for (int p = 0; p < 64; ++p) I.s3perm[p] = (uint8_t)s3_perm_elem_avx2(p);
+        I.use_q = true;
+        I.act16_mode = true;
+        return true;
+    }
+    return !on;
+}
+bool NcxCpuExpertPool::act16() const { return p_->act16_mode; }
+
 bool NcxCpuExpertPool::set_int8(bool on) {
     Impl& I = *p_;
     I.use_q = false;
+    I.act16_mode = false;
 #if defined(NCX_CPUX_HAVE_X86)
     if (on && I.dot == rows_dot_avx512 && cpu_has("avx512vnni")) {
         I.qdot = rows_dot_q_avx512vnni;
@@ -543,8 +573,8 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     if (I.use_q) {
         // quantise each distinct W1 input once
         I.q1idx.resize((size_t)n);
-        I.q1.resize((size_t)n * W1_COLS);
-        I.q2.resize((size_t)n * W1_ROWS);
+        I.q1.resize((size_t)n * W1_COLS, I.act16_mode);
+        I.q2.resize((size_t)n * W1_ROWS, I.act16_mode);
         int nq = 0;
         for (int j = 0; j < n; ++j) {
             int found = -1;

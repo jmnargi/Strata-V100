@@ -51,6 +51,9 @@ public:
     // S3_K and MXFP4 with vpmaddubsw. Not combined with grouping. Returns whether it is active. Default off (env
     // NCX_CPU_INT8=1 turns it on); force_isa() turns it off.
     bool set_int8(bool on);
+    // V100 fork: int16-activation AVX2 vpmaddwd kernels (near-lossless, NCX_CPU_ACT16=1).
+    bool set_act16(bool on);
+    bool act16() const;
     bool int8() const;
     // Jobs with the same slab pointer (several tokens routed to one expert, e.g. prefill or a speculative batch) are
     // grouped and run through multi-RHS kernels that decode each weight once (default on; env NCX_CPU_GROUP=0 off).

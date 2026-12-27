@@ -116,11 +116,31 @@ inline void quant_act(const float* x, int n, const uint8_t* s3perm, int8_t* qn, 
         qsum[b >> 6] = (float)s;
     }
 }
+// V100 fork: int16 activation quantisation per 64-block for the AVX2 vpmaddwd path (~1e-5 rel error).
+inline void quant_act16(const float* x, int n, const uint8_t* s3perm, int16_t* qn, int16_t* qs3, int16_t* qmx, float* d) {
+    for (int b = 0; b < n; b += 64) {
+        float amax = 0.f;
+        for (int i = 0; i < 64; ++i) { const float a = x[b + i] < 0 ? -x[b + i] : x[b + i]; amax = a > amax ? a : amax; }
+        const float dd = amax / 32767.0f, inv = amax > 0.f ? 32767.0f / amax : 0.f;
+        for (int i = 0; i < 64; ++i) {
+            const float v = x[b + i] * inv;
+            int q = (int)(v >= 0.f ? v + 0.5f : v - 0.5f);
+            if (q > 32767) q = 32767; else if (q < -32767) q = -32767;
+            qn[b + i] = (int16_t)q;
+        }
+        for (int p = 0; p < 64; ++p) qs3[b + p] = qn[b + s3perm[p]];
+        for (int c = 0; c < 64; c += 32)
+            for (int i = 0; i < 16; ++i) { qmx[b + c + i] = qn[b + c + 2 * i]; qmx[b + c + 16 + i] = qn[b + c + 2 * i + 1]; }
+        d[b >> 6] = dd;
+    }
+}
 // int8 kernel: codes it does not handle fall back to the float kernel with x
 using RowsDotQFn = void (*)(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                             const float* x, const QAct& q, float* out);
 
 #if defined(NCX_CPUX_HAVE_X86)
+void rows_dot_q16_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                            const float* x, const QAct& q, float* out);
 void rows_dot_q_avx512vnni(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                            const float* x, const QAct& q, float* out);
 void rows_dot_q_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
