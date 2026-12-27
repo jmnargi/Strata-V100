@@ -840,6 +840,54 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata PRIVATE strata_qwen35)
   target_compile_definitions(strata PRIVATE STRATA_HAVE_QWEN35=1)
 
+  # Muse-Glimmer 1.5 30B (GGUF architecture "muse-glimmer"): a separate engine binary built from the vendored
+  # llama.cpp (pinned 3cf0325) with sm_70 CUDA kernels, compact SWA-2048 ring and hybrid global/SWA KV cache.
+  # Built as an ExternalProject so its GGML_CUDA / BUILD_SHARED_LIBS cache variables never collide with
+  # Strata's own static ggml-cpu build.  `strata --model <muse-glimmer.gguf>` execs the sibling strata-muse.
+  option(STRATA_MUSE_GLIMMER "Build the Muse-Glimmer 1.5 30B V100 engine (strata-muse)" OFF)
+  if(STRATA_MUSE_GLIMMER)
+    target_sources(strata PRIVATE src/muse/strata_muse_launch.cpp)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_MUSE_GLIMMER=1)
+    include(ExternalProject)
+    set(STRATA_MUSE_CUDA_ARCH "70" CACHE STRING "CUDA architecture for strata-muse (70 = Tesla V100)")
+    find_program(STRATA_MUSE_NINJA ninja)
+    if(WIN32)
+      set(_strata_muse_exe "${CMAKE_BINARY_DIR}/muse-llama/bin/strata-muse.exe")
+    else()
+      set(_strata_muse_exe "${CMAKE_BINARY_DIR}/muse-llama/bin/strata-muse")
+    endif()
+    set(_muse_cmake_args
+      -DCMAKE_BUILD_TYPE=Release
+      -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}
+      -DCMAKE_CUDA_ARCHITECTURES=${STRATA_MUSE_CUDA_ARCH}
+      -DGGML_CUDA=ON
+      -DGGML_CUDA_FA_QUANTS=all
+      -DLLAMA_BUILD_SERVER=ON
+      -DLLAMA_BUILD_TESTS=OFF
+      -DLLAMA_BUILD_EXAMPLES=OFF
+      -DLLAMA_BUILD_TOOLS=ON
+      -DLLAMA_BUILD_APP=OFF
+      -DLLAMA_BUILD_UI=OFF
+      -DLLAMA_USE_PREBUILT_UI=OFF)
+    if(STRATA_MUSE_NINJA)
+      list(APPEND _muse_cmake_args -G Ninja -DCMAKE_MAKE_PROGRAM=${STRATA_MUSE_NINJA})
+    endif()
+    ExternalProject_Add(strata-muse-engine
+      SOURCE_DIR "${CMAKE_SOURCE_DIR}/third_party/llama.cpp"
+      BINARY_DIR "${CMAKE_BINARY_DIR}/muse-llama"
+      DOWNLOAD_COMMAND ""
+      UPDATE_COMMAND ""
+      PATCH_COMMAND ${CMAKE_COMMAND}
+        -DSTRATA_MUSE_SRC=${CMAKE_SOURCE_DIR}/third_party/llama.cpp
+        -DSTRATA_MUSE_PATCH=${CMAKE_SOURCE_DIR}/patches/muse-glimmer-v100-llamacpp.patch
+        -P ${CMAKE_SOURCE_DIR}/cmake/strata_muse_patch.cmake
+      CONFIGURE_COMMAND ${CMAKE_COMMAND} ${_muse_cmake_args} "${CMAKE_SOURCE_DIR}/third_party/llama.cpp"
+      BUILD_COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}/muse-llama" --target strata-muse -j 8
+      INSTALL_COMMAND ""
+      BUILD_BYPRODUCTS "${_strata_muse_exe}")
+    add_dependencies(strata strata-muse-engine)
+  endif()
+
   # Hy4 has its own MLA, router and Engram. Keep the Qwen execution paths unchanged.
   if(STRATA_BUILD_HY4)
     add_library(strata_hy4_kernels STATIC src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp

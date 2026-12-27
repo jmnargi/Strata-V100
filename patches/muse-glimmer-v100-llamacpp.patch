@@ -1,0 +1,570 @@
+diff --git a/include/llama.h b/include/llama.h
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -389,6 +389,8 @@ extern "C" {
+ 
+         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
+         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
++        enum ggml_type type_k_swa; // data type for K cache of SWA layers; GGML_TYPE_COUNT = same as type_k
++        enum ggml_type type_v_swa; // data type for V cache of SWA layers; GGML_TYPE_COUNT = same as type_v
+ 
+         // Abort callback
+         // if it returns true, execution of llama_decode() will be aborted
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -18,6 +18,8 @@ struct llama_memory_params {
+     // kv cache
+     ggml_type type_k;
+     ggml_type type_v;
++    ggml_type type_k_swa;
++    ggml_type type_v_swa;
+ 
+     // use full-size SWA cache
+     bool swa_full;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -387,6 +387,8 @@ llama_context::llama_context(
+         llama_memory_params params_mem = {
+             /*.type_k    =*/ params.type_k,
+             /*.type_v    =*/ params.type_v,
++            /*.type_k_swa=*/ params.type_k_swa,
++            /*.type_v_swa=*/ params.type_v_swa,
+             /*.swa_full  =*/ params.swa_full,
+             /*.ctx_type  =*/ cparams.ctx_type,
+             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
+@@ -3671,6 +3673,8 @@ llama_context_params llama_context_default_params() {
+         /*.cb_eval_user_data           =*/ nullptr,
+         /*.type_k                      =*/ GGML_TYPE_F16,
+         /*.type_v                      =*/ GGML_TYPE_F16,
++        /*.type_k_swa                  =*/ GGML_TYPE_COUNT,
++        /*.type_v_swa                  =*/ GGML_TYPE_COUNT,
+         /*.abort_callback              =*/ nullptr,
+         /*.abort_callback_data         =*/ nullptr,
+         /*.embeddings                  =*/ false,
+@@ -3729,7 +3733,12 @@ llama_context * llama_init_from_model(
+         return nullptr;
+     }
+ 
+-    if (ggml_is_quantized(params.type_v) && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
++    // Strata-V100: resolve SWA KV-type sentinels before validation and memory creation
++    if (params.type_k_swa == GGML_TYPE_COUNT) params.type_k_swa = params.type_k;
++    if (params.type_v_swa == GGML_TYPE_COUNT) params.type_v_swa = params.type_v;
++
++    if ((ggml_is_quantized(params.type_v) || ggml_is_quantized(params.type_v_swa)) &&
++        params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+             LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for quantized V cache\n", __func__);
+             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+@@ -3740,25 +3749,24 @@ llama_context * llama_init_from_model(
+         }
+     }
+ 
+-    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
+-        const uint32_t blck_size = ggml_blck_size(params.type_k);
+-        for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+-            if (model->hparams.n_embd_head_k(il) % blck_size != 0) {
+-                LLAMA_LOG_ERROR("%s: K cache type %s with block size %u does not divide n_embd_head_k=%u\n",
+-                    __func__, ggml_type_name(params.type_k), blck_size, model->hparams.n_embd_head_k(il));
+-                return nullptr;
+-            }
+-        }
+-    }
+ 
+-    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_v)) {
+-        const uint32_t blck_size = ggml_blck_size(params.type_v);
+-        for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+-            if (model->hparams.n_embd_head_v(il) % blck_size != 0) {
+-                LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
+-                    __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
+-                return nullptr;
++    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED) {
++        const auto check_kv_type = [&](ggml_type t, bool is_k) -> bool {
++            if (!ggml_is_quantized(t)) return true;
++            const uint32_t blck_size = ggml_blck_size(t);
++            for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
++                const uint32_t head = is_k ? model->hparams.n_embd_head_k(il) : model->hparams.n_embd_head_v(il);
++                if (head % blck_size != 0) {
++                    LLAMA_LOG_ERROR("%s: %s cache type %s with block size %u does not divide n_embd_head=%u\n",
++                        __func__, is_k ? "K" : "V", ggml_type_name(t), blck_size, head);
++                    return false;
++                }
+             }
++            return true;
++        };
++        if (!check_kv_type(params.type_k, true) || !check_kv_type(params.type_k_swa, true) ||
++            !check_kv_type(params.type_v, false) || !check_kv_type(params.type_v_swa, false)) {
++            return nullptr;
+         }
+     }
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2475,6 +2475,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             *this,
+                             params.type_k,
+                             params.type_v,
++                            params.type_k_swa,
++                            params.type_v_swa,
+                             !cparams.flash_attn,
+                             cparams.offload_kqv,
+                             params.swa_full,
+@@ -2515,6 +2517,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             *this,
+                             params.type_k,
+                             params.type_v,
++                            params.type_k_swa,
++                            params.type_v_swa,
+                             !cparams.flash_attn,
+                             cparams.offload_kqv,
+                             params.swa_full,
+@@ -2701,6 +2705,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                                     *this,
+                                     params.type_k,
+                                     params.type_v,
++                                    params.type_k_swa,
++                                    params.type_v_swa,
+                                     !cparams.flash_attn,
+                                     cparams.offload_kqv,
+                                     params.swa_full,
+@@ -2718,6 +2724,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                                     *this,
+                                     params.type_k,
+                                     params.type_v,
++                                    params.type_k_swa,
++                                    params.type_v_swa,
+                                     !cparams.flash_attn,
+                                     cparams.offload_kqv,
+                                     params.swa_full,
+diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
+--- a/src/llama-kv-cache-iswa.h
++++ b/src/llama-kv-cache-iswa.h
+@@ -13,6 +13,46 @@
+ 
+ class llama_kv_cache_iswa : public llama_memory_i {
+ public:
++    llama_kv_cache_iswa(
++            const llama_model & model,
++                    ggml_type   type_k,
++                    ggml_type   type_v,
++                    ggml_type   type_k_swa,
++                    ggml_type   type_v_swa,
++                         bool   v_trans,
++                         bool   offload,
++                         bool   swa_full,
++                         bool   unified,
++                     uint32_t   kv_size,
++                     uint32_t   n_seq_max,
++                     uint32_t   n_ubatch,
++                     uint32_t   n_pad,
++               llama_memory_t   mem_other,
++        const layer_filter_cb & filter,
++        const  layer_reuse_cb & reuse,
++        const  layer_share_cb & share);
++
++    llama_kv_cache_iswa(
++            const llama_model & model,
++            const llama_hparams & hparams,
++                    ggml_type   type_k,
++                    ggml_type   type_v,
++                    ggml_type   type_k_swa,
++                    ggml_type   type_v_swa,
++                         bool   v_trans,
++                         bool   offload,
++                         bool   swa_full,
++                         bool   unified,
++                     uint32_t   kv_size,
++                     uint32_t   n_seq_max,
++                     uint32_t   n_ubatch,
++                     uint32_t   n_pad,
++               llama_memory_t   mem_other,
++        const layer_filter_cb & filter,
++        const  layer_reuse_cb & reuse,
++        const  layer_share_cb & share);
++
++    // Backward-compatible overloads: SWA KV types default to the base KV types.
+     llama_kv_cache_iswa(
+             const llama_model & model,
+                     ggml_type   type_k,
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -15,6 +15,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+         const llama_model & model,
+                 ggml_type   type_k,
+                 ggml_type   type_v,
++                ggml_type   type_k_swa,
++                ggml_type   type_v_swa,
+                      bool   v_trans,
+                      bool   offload,
+                      bool   swa_full,
+@@ -27,10 +29,33 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+     const layer_filter_cb & filter,
+     const  layer_reuse_cb & reuse,
+     const  layer_share_cb & share) :
+-    llama_kv_cache_iswa(model, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
++    llama_kv_cache_iswa(model, model.hparams, type_k, type_v, type_k_swa, type_v_swa, v_trans, offload, swa_full, unified,
+             kv_size, n_seq_max, n_ubatch, n_pad, mem_other, filter, reuse, share) {
+ }
+ 
++
++// Backward-compatible overloads (existing callers that do not specify SWA KV types).
++llama_kv_cache_iswa::llama_kv_cache_iswa(
++        const llama_model & model,
++                ggml_type   type_k,
++                ggml_type   type_v,
++                     bool   v_trans,
++                     bool   offload,
++                     bool   swa_full,
++                     bool   unified,
++                 uint32_t   kv_size,
++                 uint32_t   n_seq_max,
++                 uint32_t   n_ubatch,
++                 uint32_t   n_pad,
++           llama_memory_t   mem_other,
++    const layer_filter_cb & filter,
++    const  layer_reuse_cb & reuse,
++    const  layer_share_cb & share) :
++    llama_kv_cache_iswa(model, type_k, type_v, GGML_TYPE_COUNT, GGML_TYPE_COUNT,
++            v_trans, offload, swa_full, unified, kv_size, n_seq_max, n_ubatch, n_pad,
++            mem_other, filter, reuse, share) {
++}
++
+ llama_kv_cache_iswa::llama_kv_cache_iswa(
+         const llama_model & model,
+         const llama_hparams & hparams,
+@@ -47,6 +72,29 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+            llama_memory_t   mem_other,
+     const layer_filter_cb & filter,
+     const  layer_reuse_cb & reuse,
++    const  layer_share_cb & share) :
++    llama_kv_cache_iswa(model, hparams, type_k, type_v, GGML_TYPE_COUNT, GGML_TYPE_COUNT,
++            v_trans, offload, swa_full, unified, kv_size, n_seq_max, n_ubatch, n_pad,
++            mem_other, filter, reuse, share) {
++}
++llama_kv_cache_iswa::llama_kv_cache_iswa(
++        const llama_model & model,
++        const llama_hparams & hparams,
++                ggml_type   type_k,
++                ggml_type   type_v,
++                ggml_type   type_k_swa,
++                ggml_type   type_v_swa,
++                     bool   v_trans,
++                     bool   offload,
++                     bool   swa_full,
++                     bool   unified,
++                 uint32_t   kv_size,
++                 uint32_t   n_seq_max,
++                 uint32_t   n_ubatch,
++                 uint32_t   n_pad,
++           llama_memory_t   mem_other,
++    const layer_filter_cb & filter,
++    const  layer_reuse_cb & reuse,
+     const  layer_share_cb & share) : unified(unified) {
+ 
+     // chain filters
+@@ -99,8 +147,13 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+ 
+     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
+ 
++    const ggml_type type_k_swa_resolved = type_k_swa == GGML_TYPE_COUNT ? type_k : type_k_swa;
++    const ggml_type type_v_swa_resolved = type_v_swa == GGML_TYPE_COUNT ? type_v : type_v_swa;
++    LLAMA_LOG_INFO("%s: SWA KV types K=%s V=%s (base K=%s V=%s)\n", __func__,
++            ggml_type_name(type_k_swa_resolved), ggml_type_name(type_v_swa_resolved),
++            ggml_type_name(type_k), ggml_type_name(type_v));
+     kv_swa = std::make_unique<llama_kv_cache>(
+-            model, hparams, type_k, type_v,
++            model, hparams, type_k_swa_resolved, type_v_swa_resolved,
+             v_trans, offload, unified, size_swa, n_seq_max, n_pad,
+             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+ }
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2456,6 +2456,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cache_type_v = kv_cache_type_from_str(value);
+         }
+     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
++    add_opt(common_arg(
++        {"--cache-type-k-swa"}, "TYPE",
++        string_format(
++            "KV cache data type for K of the SWA layers, ignored by models without a separate SWA cache\n"
++            "allowed values: %s\n"
++            "(default: same as --cache-type-k)",
++            get_all_kv_cache_types().c_str()
++        ),
++        [](common_params & params, const std::string & value) {
++            params.cache_type_k_swa = kv_cache_type_from_str(value);
++        }
++    ).set_env("LLAMA_ARG_CACHE_TYPE_K_SWA"));
++    add_opt(common_arg(
++        {"--cache-type-v-swa"}, "TYPE",
++        string_format(
++            "KV cache data type for V of the SWA layers, ignored by models without a separate SWA cache\n"
++            "allowed values: %s\n"
++            "(default: same as --cache-type-v)",
++            get_all_kv_cache_types().c_str()
++        ),
++        [](common_params & params, const std::string & value) {
++            params.cache_type_v_swa = kv_cache_type_from_str(value);
++        }
++    ).set_env("LLAMA_ARG_CACHE_TYPE_V_SWA"));
+     add_opt(common_arg(
+         {"--hellaswag"},
+         "compute HellaSwag score over random tasks from datafile supplied with -f",
+diff --git a/common/common.h b/common/common.h
+--- a/common/common.h
++++ b/common/common.h
+@@ -586,6 +586,8 @@ struct common_params {
+ 
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
++    ggml_type cache_type_k_swa = GGML_TYPE_COUNT; // KV cache data type for K of SWA layers (COUNT = same as K)
++    ggml_type cache_type_v_swa = GGML_TYPE_COUNT; // KV cache data type for V of SWA layers (COUNT = same as V)
+ 
+     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
+ 
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1748,8 +1748,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.swa_full          = params.swa_full;
+     cparams.kv_unified        = params.kv_unified;
+ 
+-    cparams.type_k = params.cache_type_k;
+-    cparams.type_v = params.cache_type_v;
++    cparams.type_k     = params.cache_type_k;
++    cparams.type_v     = params.cache_type_v;
++    cparams.type_k_swa = params.cache_type_k_swa;
++    cparams.type_v_swa = params.cache_type_v_swa;
+ 
+     return cparams;
+ }
+diff --git a/common/jinja/parser.cpp b/common/jinja/parser.cpp
+--- a/common/jinja/parser.cpp
++++ b/common/jinja/parser.cpp
+@@ -84,6 +84,25 @@ private:
+     bool is_identifier(const std::string & name) const {
+         return peek().t == token::identifier && peek().value == name;
+     }
++    // Strata-V100: accept unparenthesized Jinja test arguments (e.g. `x is not sameas false`)
++    // used by Muse-Glimmer 1.5's chat template; ported from ik_llama.cpp PR #3235.
++    bool is_test_argument() const {
++        switch (peek().t) {
++            case token::identifier:
++                for (const char * word : {"and", "or", "if", "else", "in", "not", "is"}) {
++                    if (peek().value == word) return false;
++                }
++                return true;
++            case token::numeric_literal:
++            case token::string_literal:
++            case token::open_square_bracket:
++            case token::open_curly_bracket:
++                return true;
++            default:
++                return false;
++        }
++    }
++
+ 
+     bool is_statement(const std::vector<std::string> & names) const {
+         if (peek(0).t != token::open_statement || peek(1).t != token::identifier) {
+@@ -429,8 +448,13 @@ private:
+             bool negate = false;
+             if (is_identifier("not")) { ++current; negate = true; }
+             auto test_id = parse_primary_expression();
+-            // FIXME: tests can also be expressed like this: if x is eq 3
+-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
++            if (is(token::open_paren)) {
++                test_id = parse_call_expression(std::move(test_id));
++            } else if (is_test_argument()) {
++                statements args;
++                args.push_back(parse_call_member_expression());
++                test_id = mk_stmt<call_expression>(start_pos, std::move(test_id), std::move(args));
++            }
+             operand = mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
+         }
+         return operand;
+diff --git a/common/jinja/value.cpp b/common/jinja/value.cpp
+--- a/common/jinja/value.cpp
++++ b/common/jinja/value.cpp
+@@ -514,9 +514,15 @@ const func_builtins & global_builtins() {
+             return mk_val<value_bool>(res);
+         }},
+         {"test_is_sameas", [](const func_args & args) -> value {
+-            // Check if an object points to the same memory address as another object
+-            (void)args;
+-            throw not_implemented_exception("sameas test not implemented");
++            // Strata-V100: implement Jinja `sameas` (Muse-Glimmer 1.5 chat template),
++            // ported from ik_llama.cpp PR #3235.
++            args.ensure_count(2, 2);
++            value a = args.get_pos(0);
++            value b = args.get_pos(1);
++            bool res = a == b ||
++                (is_val<value_bool>(a) && is_val<value_bool>(b) && a->as_bool() == b->as_bool()) ||
++                (is_val<value_none>(a) && is_val<value_none>(b));
++            return mk_val<value_bool>(res);
+         }},
+         {"test_is_escaped", [](const func_args & args) -> value {
+             (void)args;
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -38,6 +38,10 @@ else()
+         add_subdirectory(export-lora)
+     endif()
+     add_subdirectory(fit-params)
++    # Strata-V100: Muse-Glimmer 1.5 30B V100 engine (src/muse)
++    if (EXISTS "${CMAKE_SOURCE_DIR}/../../src/muse/CMakeLists.txt")
++        add_subdirectory("${CMAKE_SOURCE_DIR}/../../src/muse" "${CMAKE_BINARY_DIR}/strata-muse")
++    endif()
+     if (GGML_METAL)
+         add_subdirectory(tuning)
+     endif()
+diff --git a/tools/ui/CMakeLists.txt b/tools/ui/CMakeLists.txt
+new file mode 100644
+--- /dev/null
++++ b/tools/ui/CMakeLists.txt
+@@ -0,0 +1,73 @@
++set(TARGET llama-ui)
++
++set(LLAMA_UI_HF_BUCKET "ggml-org/llama-ui" CACHE STRING "Hugging Face bucket name for prebuilt UI assets")
++set(LLAMA_UI_GZIP      ON                  CACHE BOOL   "Apply gzip compress to assets to save bandwidth")
++
++# Backward compat: forward old var to new one
++if(DEFINED LLAMA_BUILD_WEBUI)
++    set(LLAMA_BUILD_UI ${LLAMA_BUILD_WEBUI})
++    message(DEPRECATION "LLAMA_BUILD_WEBUI is deprecated, use LLAMA_BUILD_UI instead")
++endif()
++if(DEFINED LLAMA_USE_PREBUILT_WEBUI)
++    set(LLAMA_USE_PREBUILT_UI ${LLAMA_USE_PREBUILT_WEBUI})
++    message(DEPRECATION "LLAMA_USE_PREBUILT_WEBUI is deprecated, use LLAMA_USE_PREBUILT_UI instead")
++endif()
++if(DEFINED LLAMA_WEBUI_HF_BUCKET)
++    set(LLAMA_UI_HF_BUCKET ${LLAMA_WEBUI_HF_BUCKET})
++    message(DEPRECATION "LLAMA_WEBUI_HF_BUCKET is deprecated, use LLAMA_UI_HF_BUCKET instead")
++endif()
++
++# Resolve HF asset version: explicit env var > derived from build number > unset
++if(DEFINED ENV{HF_WEBUI_VERSION})
++    set(HF_UI_VERSION "$ENV{HF_WEBUI_VERSION}")
++    message(DEPRECATION "HF_WEBUI_VERSION env var is deprecated, use HF_UI_VERSION instead")
++elseif(DEFINED ENV{HF_UI_VERSION})
++    set(HF_UI_VERSION "$ENV{HF_UI_VERSION}")
++elseif(DEFINED LLAMA_BUILD_NUMBER)
++    set(HF_UI_VERSION "b${LLAMA_BUILD_NUMBER}")
++else()
++    set(HF_UI_VERSION "")
++endif()
++
++if(NOT "${HF_UI_VERSION}" STREQUAL "" AND NOT HF_UI_VERSION MATCHES "^[A-Za-z0-9._-]+$")
++    message(FATAL_ERROR "UI: invalid HF_UI_VERSION='${HF_UI_VERSION}' - must match ^[A-Za-z0-9._-]+$")
++endif()
++
++set(UI_CPP "${CMAKE_CURRENT_BINARY_DIR}/ui.cpp")
++set(UI_H   "${CMAKE_CURRENT_BINARY_DIR}/ui.h")
++
++# Provision assets and generate ui.cpp/ui.h natively in CMake at build time.
++# The generated sources are compiled by the regular target toolchain; no
++# build-time host executable is needed (works in any cross-compile setup).
++# The script uses copy_if_different semantics, so the library below only
++# recompiles when the generated contents actually change.
++add_custom_target(llama-ui-assets ALL
++    BYPRODUCTS ${UI_CPP} ${UI_H}
++    COMMAND ${CMAKE_COMMAND}
++        "-DUI_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
++        "-DUI_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
++        "-DLLAMA_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
++        "-DLLAMA_BUILD_NUMBER=${LLAMA_BUILD_NUMBER}"
++        "-DHF_BUCKET=${LLAMA_UI_HF_BUCKET}"
++        "-DHF_VERSION=${HF_UI_VERSION}"
++        "-DHF_ENABLED=${LLAMA_USE_PREBUILT_UI}"
++        "-DBUILD_UI=${LLAMA_BUILD_UI}"
++        "-DLLAMA_UI_GZIP=${LLAMA_UI_GZIP}"
++        -P "${PROJECT_SOURCE_DIR}/scripts/ui-assets.cmake"
++    COMMENT "Provisioning UI assets"
++    VERBATIM
++)
++
++set_source_files_properties(${UI_CPP} ${UI_H} PROPERTIES GENERATED TRUE)
++
++add_library(${TARGET} STATIC ${UI_CPP} ${UI_H})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
++add_dependencies(${TARGET} llama-ui-assets)
++
++if (BUILD_SHARED_LIBS)
++    set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
++endif()
++
++target_include_directories(${TARGET} PUBLIC
++    ${CMAKE_CURRENT_BINARY_DIR}
++)
+diff --git a/tools/ui/ui.h.in b/tools/ui/ui.h.in
+new file mode 100644
+--- /dev/null
++++ b/tools/ui/ui.h.in
+@@ -0,0 +1,21 @@
++// Generated by scripts/ui-assets.cmake - do not edit.
++
++#pragma once
++
++#include <array>
++#include <string>
++
++// Defined as 1 only when assets were embedded (tools/server checks defined()).
++#cmakedefine LLAMA_UI_HAS_ASSETS 1
++
++struct llama_ui_asset {
++    std::string           name;
++    const unsigned char * data;
++    std::size_t           size;
++    std::string           etag;
++    std::string           type;
++};
++
++const llama_ui_asset * llama_ui_find_asset(const std::string & name);
++bool llama_ui_use_gzip();
++const std::array<llama_ui_asset, @N_ASSETS@> & llama_ui_get_assets();
+diff --git a/tools/ui/ui.cpp.in b/tools/ui/ui.cpp.in
+new file mode 100644
+--- /dev/null
++++ b/tools/ui/ui.cpp.in
+@@ -0,0 +1,36 @@
++// Generated by scripts/ui-assets.cmake - do not edit.
++
++#include "ui.h"
++
++@ASSET_ARRAYS@
++#if defined(LLAMA_UI_HAS_ASSETS)
++static const std::array<llama_ui_asset, @N_ASSETS@> g_assets = {{
++@ASSET_TABLE@
++}};
++#endif
++
++const llama_ui_asset * llama_ui_find_asset(const std::string & name) {
++#if defined(LLAMA_UI_HAS_ASSETS)
++    for (const auto & a : g_assets) {
++        if (a.name == name) {
++            return &a;
++        }
++    }
++#else
++    (void) name;
++#endif
++    return nullptr;
++}
++
++const std::array<llama_ui_asset, @N_ASSETS@> & llama_ui_get_assets() {
++#if defined(LLAMA_UI_HAS_ASSETS)
++    return g_assets;
++#else
++    static const std::array<llama_ui_asset, 0> empty{};
++    return empty;
++#endif
++}
++
++bool llama_ui_use_gzip() {
++    return @USE_GZIP@;
++}

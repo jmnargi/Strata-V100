@@ -1,0 +1,14 @@
+{
+  "case": "base_8k",
+  "dflash": false,
+  "draft_n": 0,
+  "streams": 1,
+  "prompt_tokens": 8192,
+  "max_tokens": 64,
+  "boot_s": 7.63,
+  "wall_s": 8.97,
+  "in_tokens": 5960,
+  "out_tokens": 64,
+  "out_tok_s": 7.13,
+  "gpu_temp_c": 46
+}

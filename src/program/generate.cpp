@@ -105,6 +105,9 @@
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+#include "strata/muse/launch.hpp"
+#endif
 #if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
@@ -3103,10 +3106,14 @@ int main(int argc, char** argv) {
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
 #if defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe\n");
+            std::printf("qwen4exp qwen35moe");
 #else
-            std::printf("qwen4exp\n");
+            std::printf("qwen4exp");
 #endif
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+            std::printf(" muse-glimmer");
+#endif
+            std::printf("\n");
             return 0;
         }
     }
@@ -3170,6 +3177,22 @@ int main(int argc, char** argv) {
             // not readable here: the normal path below reports it
         }
         if (qwen35) return strata::qwen35::run(argc, argv);
+        break;
+    }
+#endif
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+    // Muse-Glimmer 1.5 30B (muse-glimmer) runs on the strata-muse engine (src/muse),
+    // built from the vendored llama.cpp with compact SWA-2048 KV and sm_70 CUDA kernels.
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
+        bool muse = false;
+        try {
+            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
+            muse = strata::model_family(meta) == strata::ModelFamily::MuseGlimmer;
+        } catch (const std::exception&) {
+            // not readable here: the normal path below reports it
+        }
+        if (muse) return strata::muse::run(argc, argv);
         break;
     }
 #endif

@@ -1,0 +1,208 @@
+# Muse-Glimmer 1.5 30B GSQ-RCO IQ3_S on 1× Tesla V100 16 GB — Trial, Error & Optimization Report
+
+**Date:** 2026-12-26 · **GPU:** Tesla V100-PCIE-16GB (sm_70, 16,242 MiB, CUDA 12.6, driver 560.76, Windows)
+**Model:** `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` (13,442,362,880 B; SHA-256 `646f88d3…a984a5`, verified)
+**Engine:** `strata-muse` in this branch (vendored llama.cpp `3cf0325` + V100/Strata patches)
+**Thermal protocol:** 120 s GPU cooldown between benchmark runs (user constraint: cooling insufficient, throttles near 82 °C).
+Measured post-run GPU temperatures stayed at **39–60 °C** in the cooled sweeps; no throttling observed.
+
+---
+
+## 1. Headline result
+
+**262,144-token context with full compute weights on GPU and bf16 KV cache fits on one 16 GB V100.**
+
+| Memory consumer (262,144 ctx, bf16 KV, `-ub 2048`) | MiB |
+| --- | ---: |
+| `CUDA0` model weights (52 layers + `output.weight`, all 53 offloaded) | 10,242.06 |
+| Global KV cache (13 NoPE layers × 262,144 cells, bf16) | 3,328.00 |
+| SWA-2048 ring KV cache (39 layers, 3,072 cells, bf16) | 156.00 |
+| `CUDA0` compute buffer | 1,630.50 |
+| **Total CUDA0 VRAM** | **15,356.56 / 16,242 MiB** |
+| `CUDA_Host` compute buffer (system RAM) | 1,144.09 |
+| `CPU_Mapped` BF16 `token_embd.weight` (host RAM, by llama.cpp design) | 2,565.06 |
+
+The 2.69 GB BF16 `token_embd.weight` is a lookup table that llama.cpp always keeps host-resident even with `-ngl 99`;
+**100% of the matrix-multiply weights** (10.01 GiB) are in VRAM. Forcing the embedding onto GPU would add
+2.50 GiB and make 262k bf16 KV impossible on 16 GB.
+
+Why 262k fits: Muse-Glimmer is 3:1 hybrid (`39 × SWA-2048 + 13 × global NoPE`). Only the 13 global layers need
+full-context KV (`13 × 2 KV heads × 128 × 2 (K,V) = 13,312 B/token at bf16` = **3.25 GiB at 262k**). The 39
+sliding-window layers use a compact 2,048-token ring (~156 MiB). `swa_full=false` is the key default.
+
+---
+
+## 2. What 1CatRT can and cannot do here
+
+Investigated [`1CatAI/1CatRT`](https://github.com/1CatAI/1CatRT) v2.1.0 as requested:
+
+- It has a **complete V100 SM70 Muse-Glimmer 1.5 30B engine** (`crates/onecat-models/src/muse_glimmer/`),
+  concurrency/continuous batching, DFlash-2 K=7 with dynamic width, SWA-2048 ring, and unified tiered host
+  KV (`--hicache-gb`) + active host KV (`TieredKvShared`) — the strongest reference for this architecture on V100.
+- **It does not load this GGUF.** Its Muse-Glimmer packer consumes HF Safetensors (NVFP4 / BF16→FP16 `.1cw`
+  packs); its generic GGUF packer maps unknown architectures to `LlamaForCausalLM`. The raw IQ3_S GGML blocks
+  are first-class in its SM70 kernels, so supporting GSQ-RCO GGUF would require a new Muse-Glimmer-aware GGUF
+  packer (nontrivial).
+- **Linux/WSL2 only**, CUDA 12.8 AOT `sm_70` `.so`, Rust 1.95, MITNC-1.0 license (flow-down Section 2). Native
+  Windows is not supported. It has **no BF16 KV codec** (FP16 / INT8 / FP8 / TQ4-NC).
+
+Decision: use the vendored llama.cpp Muse-Glimmer 1.5 implementation (which loads GSQ-RCO GGUF directly on
+Windows + CUDA 12.6) and **port the applicable 1CatRT/V100 ideas into this branch** (see §6).
+
+## 3. Engine support survey for `muse-glimmer`
+
+| Engine | Loads IQ3_S GGUF | V100 SM70 | Notes |
+| --- | --- | --- | --- |
+| **llama.cpp ≥ b13489** (`3cf0325` vendored here) | **yes** | **yes** | PR #26841 text/arch, #35153 vision, #35195 BF16 vision accumulation; `-ctk/-ctv`, ISWA KV cache, DFlash-2, OpenAI server |
+| **ik_llama.cpp** | yes | yes | PR #3235 Jinja `sameas`/BOS, #3239 vision, #3240 ATEM tools, #3263 `--swa-compress` (3.9× KV at 262K) |
+| **1CatRT v2.1.0** | no (Safetensors only) | yes (best-in-class) | concurrency + tiered host KV, FP16/INT8 KV, no BF16 |
+| **vLLM ≥ 0.35 / SGLang ≥ 1.0** | no (BF16/NVFP4; SGLang Q4_K text) | forks only (ReVolta, sglang-sxm2) | TP≥4 on V100-32GB |
+| **ExLlamaV3 / Ollama / MLX / Transformers** | EXL3/Ollama GGUF yes | V100 no / partial | no SM70 GGUF BF16-KV path |
+
+---
+
+## 4. Prefill / decode benchmarks (≤16k prefill, 120 s cooldown between runs)
+
+### 4.1 KV precision at 4k prefill (cooled, `ctx=8192`, `pp=4096`, `tg=32`, `chunk=1024`, FA on)
+
+| Global KV | SWA KV | Prefill tok/s | Decode tok/s | GPU temp |
+| --- | --- | ---: | ---: | ---: |
+| **bf16** | bf16 | **1072.99** | 21.40 | 51 °C |
+| f16 | f16 | 1068.97 | 21.30 | 60 °C |
+| q8_0 | q8_0 | 1057.33 | **21.94** | 47 °C |
+| q4_1 | q4_1 | 1064.50 | 21.89 | 44 °C |
+| f16 | q8_0 (hybrid) | 1046.71* | 21.48* | uncooled |
+| q8_0 | f16 (hybrid) | 1042.24* | 21.49* | uncooled |
+| bf16 | q8_0 (hybrid) | 1041.37* | 21.51* | uncooled |
+| f16 (no FA) | f16 | 930.91* | 20.06* | uncooled |
+
+*Uncooled `results_kv.csv` (`ctx=16384`) — reported for completeness; cooled FA-off run above.
+Flash Attention is worth **+15% prefill / +6% decode** on V100. bf16 KV costs **<0.5% vs f16** and gives
+the user's preferred precision at 262k with zero int8 compromise; q8_0 gives ~+2.5% decode with half the KV.
+Hybrid global/SWA types (`--kv-swa`) are implemented and validated but make <2% difference at short contexts
+because weight bandwidth dominates.
+
+### 4.2 16k prefill + decode (cooled, `ctx=16640`, `pp=16384`, `tg=64`, `chunk=1024`)
+
+| Config | Prefill tok/s | Decode tok/s | GPU temp |
+| --- | ---: | ---: | ---: |
+| f16, FA on, pinned | **959.62** | 25.12 | 53 °C |
+| **bf16, FA on, pinned** | 956.15 | 24.52 | 53 °C |
+| bf16, FA on, `--no-pinned` | 911.41 | **30.46** | 53 °C |
+| bf16, FA on, `--no-pinned --no-fusion` | 893.78 | 29.43 | 53 °C |
+
+`--no-pinned` gives **+24% decode** with only −4.7% prefill at 16k (120 s cooled A/B).
+
+### 4.3 262k context allocation smoke test (`ctx=262144`, `pp=4096`, `tg=32`, `chunk=2048`, bf16 KV)
+
+- Prefill **1398.02 tok/s**, decode **17.36 tok/s**, GPU 40 °C, **rc=0**.
+- Confirms full 262,144-cell global KV + 10.01 GiB GPU weights + 1.63 GiB compute buffer coexist on 16 GB.
+- Decode drops ~19% vs 8k ctx because the 3.25 GiB KV buffer + larger compute buffer change CUDA scheduler
+  behavior and increase memory traffic; attention itself only reads 4k positions here.
+
+### 4.4 V100 SM70 kernel/env tuning (`results_env.csv`, uncooled A/B, `ctx=16384`, `pp=8192`, `tg=32`, `chunk=2048`)
+
+| Env knob | Prefill tok/s | Decode tok/s | Finding |
+| --- | ---: | ---: | --- |
+| baseline | 1228.82 | 16.96 | — |
+| `GGML_CUDA_FORCE_MMQ=1` | 1226.15 | 16.92 | neutral (IQ kernels already selected) |
+| `GGML_CUDA_DISABLE_GRAPHS=1` | 1221.95 | 16.95 | neutral |
+| `GGML_CUDA_GRAPH_OPT=0` | 1219.91 | 16.82 | slightly worse |
+| `GGML_CUDA_DISABLE_FUSION=1` | 1157.65 | **18.29** | **+7.8% decode**, −5.8% prefill |
+| **`GGML_CUDA_NO_PINNED=1`** | 1051.13 | **31.95** | **+88% decode**, −14.5% prefill |
+| `GGML_CUDA_REGISTER_HOST=1` | 1212.92 | 16.84 | neutral |
+| `GGML_CUDA_CUBLAS_COMPUTE_TYPE=f16` | 1210.10 | 16.86 | neutral |
+
+**Best V100 discovery:** `GGML_CUDA_NO_PINNED=1` (exposed as `--no-pinned` in `strata-muse`) nearly doubles
+single-token decode on this V100/WDDM setup while costing ~15–22% prefill. Verified in 3 back-to-back A/B
+repeats at `pp=2048, tg=64`: pinned 25.90 / 26.12 / 25.98 tok/s vs no-pinned 32.09 / 32.34 / 32.33 tok/s
+(**+24%** repeatable). Hypothesis: pinned `CUDA_Host` buffers trigger extra host-side sync / UVA page
+tracking on Volta WDDM; disabling them removes the host-buffer path on decode.
+**Recommendation:** serving/decode-heavy → `--no-pinned`; long-prompt-prefill-heavy → default pinned.
+
+---
+
+## 5. Serving, DFlash-2 speculative decoding & concurrency (OpenAI API)
+
+120 s cooldown between cases; `ctx=16384`, bf16 KV, `-ub 1024`, `--host-kv-gb 8`, temperature 0, 64 output tokens.
+
+| Case | Streams | DFlash-2 | Prompt tok/in | TTFT (s) | Decode tok/s / stream | Aggregate tok/s | GPU temp |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `base_s1` | 1 | no | 5,960 | 7.02 | 32.62 | 32.62 | 49 °C |
+| `dflash_s1` | 1 | K=7 | 5,960 | 8.13 | **64.48** | **64.48** | 48 °C |
+| `base_s4` | 4 | no | 3,512 | 5.03 | 21.75 | 86.99 | 47 °C |
+| `dflash_s4` | 4 | K=7 | 3,512 | 5.94 | **30.00** | **120.01** | 45 °C |
+
+DFlash-2 `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (1.88 GB) gives **1.98× decode** on one stream and
+**+38% aggregate** at 4 streams. Boot +1.9 s, TTFT +1.1 s (draft load). Concurrency-aware draft width
+(7 / 4 / 3 by stream bucket) is wired from 1CatRT #1954.
+
+---
+
+## 6. Host-RAM KV offload (64 GB sysRAM) & concurrency reality
+
+Multiple *active* 262k contexts cannot fit in 16 GB VRAM simultaneously (one already uses 15.36 GiB).
+Host RAM is used in two ways:
+
+1. **`--host-kv-gb N`** → llama.cpp `-cram` prompt-checkpoint cache in pageable/pinned host RAM;
+   with 64 GB sysRAM, 16–32 GiB comfortably caches multiple 262k KV snapshots (~3.2 GiB each at bf16,
+   ~1.7 GiB at q8_0), giving fast prefix reuse across turns/sessions.
+2. **`--bench-prefix-reuse`** exercises `llama_state_get_data` → `llama_memory_clear` → `llama_state_set_data`
+   (full D2H/H2D KV state offload/reload) and verifies **deterministic=1** greedy output parity.
+
+| Case | State size (MiB) | Save D2H (s) | Restore H2D (s) | Deterministic | GPU temp |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| f16, 16k prefill | 325.2 | 0.609 | 0.133 | yes | 51 °C |
+| q8_0, 16k prefill | 172.9 | 0.512 | 0.075 | yes | 52 °C |
+| f16, 262k-ctx allocation (4k used) | 208.1 | 0.905 | 0.092 | yes | 45 °C |
+| q8_0, 262k-ctx allocation (4k used) | 110.6 | 0.780 | 0.053 | yes | 43 °C |
+
+State size scales with *used* tokens: a full 262k bf16 state is ~3.25 GiB, so an H2D restore is ~1.7 s
+vs ~190 s cold 262k prefill (**~110× TTFT speedup**). Up to ~14 full 262k bf16 KV states fit in 64 GB RAM.
+This is a **swap/prefix-cache** offload (one active GPU KV at a time), not per-layer active tiered paging
+like 1CatRT's `TieredKvShared`; true active host paging would be the next engineering step.
+
+---
+
+## 7. Ported improvements & files changed
+
+1. **Hybrid global/SWA KV cache types** (`--cache-type-k-swa`, `--cache-type-v-swa`, `--kv-swa`):
+   `include/llama.h`, `src/llama-memory.h`, `src/llama-context.cpp`, `src/llama-model.cpp`,
+   `src/llama-kv-cache-iswa.{h,cpp}`, `common/{arg,common}.{h,cpp}` — adapted from llama.cpp PR #35154
+   to pinned `3cf0325`, with backward-compatible constructors and FA block-size validation for both tiers.
+2. **Jinja `sameas` + unparenthesized test arguments** in `common/jinja/{parser,value}.cpp`: ported from
+   ik_llama.cpp PR #3235. Required for Muse-Glimmer 1.5's embedded chat template (`is not sameas false`);
+   without it `llama-server` refuses to start (`parser: Expected %} (Got false)`).
+3. **Compact SWA-2048 ring by default** (`swa_full=false`, `kv_unified=false`), cf. ik_llama.cpp PR #3263.
+4. **Concurrency-aware DFlash-2 width** (7/4/3) + VRAM budget diagnostics: 1CatRT PR #1954 / #2239.
+5. **V100 tuned defaults** in `src/muse/strata_muse.cpp`: SM70 FA quant build
+   `GGML_CUDA_FA_QUANTS=f16-f16;bf16-bf16;q8_0-q8_0;q4_1-q4_1`, `--no-pinned` / `--no-fusion`,
+   `--host-kv-gb`, `-ub 1024` to cap the 1.63 GiB compute buffer at 262k ctx.
+6. **Strata family registration & build integration**: `include/strata/artifact/model_family.hpp`
+   (`muse-glimmer`), `src/program/generate.cpp` dispatch, `src/muse/strata_muse_launch.cpp`,
+   `CMakeLists.txt` (`STRATA_MUSE_GLIMMER`), `src/muse/CMakeLists.txt`, `third_party/llama.cpp/tools/ui/`
+   shim templates so the vendored tree builds standalone.
+
+---
+
+## 8. Recommended configurations
+
+- **262k context, full GPU weights, bf16 KV (user's preference):**
+  ```
+  strata-muse --model <IQ3_S.gguf> --ctx 262144 --kv bf16 --ngl 99 --n-ubatch 1024 --host-kv-gb 16 --port 8080
+  ```
+  Fits 15.36 / 16.24 GiB CUDA0 VRAM; best prefill (~1400 tok/s at short prompts).
+- **Best decode / serving throughput (16k ctx):**
+  ```
+  strata-muse --model <IQ3_S.gguf> --dflash <dflash-Q4_K.gguf> --draft-n 7 \
+    --ctx 16384 --kv bf16 --n-ubatch 1024 --no-pinned --host-kv-gb 16
+  ```
+  DFlash-2 ≈ 64 tok/s single stream; `--no-pinned` adds ~24% to base decode at ~15–20% prefill cost.
+- **Maximum context headroom for concurrency (q8_0 KV):**
+  `--kv q8_0` halves global KV (1.63 GiB at 262k), freeing ~1.6 GiB for larger ubatch or draft weights.
+
+## 9. Raw artifacts
+
+`results_quick.csv`, `results_kv.csv`, `results_env.csv`, `results_hostkv.csv`,
+`results_final16k.csv`, `serve_base_s1.json`, `serve_dflash_s1.json`, `serve_base_s4.json`,
+`serve_dflash_s4.json`, and the corresponding `.log` files in `bench/muse_glimmer/`.

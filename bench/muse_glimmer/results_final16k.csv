@@ -1,0 +1,5 @@
+chunk,ctx,deterministic,env,fa,gpu_temp_c,kv,kv_swa,model,name,ngl,pp,pp_ms,pp_tok_s,rc,rep,restore_s,save_s,state_bytes,stderr_tail,tg,tg_ms_per_tok,tg_tok_s
+1024,16640,1,,1,53,f16,f16,K:/AIModels/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf,f16-16k,99,16384,17073.49,959.62,0,1,0.0000,0.0000,0,,64,40.433,25.12
+1024,16640,1,,1,53,bf16,bf16,K:/AIModels/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf,bf16-16k,99,16384,17135.30,956.15,0,1,0.0000,0.0000,0,,64,41.429,24.52
+1024,16640,1,['GGML_CUDA_NO_PINNED=1'],1,53,bf16,bf16,K:/AIModels/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf,bf16-16k-nopinned,99,16384,17976.60,911.41,0,1,0.0000,0.0000,0,,64,33.351,30.46
+1024,16640,1,"['GGML_CUDA_NO_PINNED=1', 'GGML_CUDA_DISABLE_FUSION=1']",1,54,bf16,bf16,K:/AIModels/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf,bf16-16k-nopinned-nofusion,99,16384,18331.23,893.78,0,1,0.0000,0.0000,0,,64,34.518,29.43
