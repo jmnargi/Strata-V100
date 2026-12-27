@@ -96,7 +96,10 @@ def run_case(exe, model, port, args, prompt_tokens, streams, max_tokens, pause):
         cmd += ["--no-pinned"]
     if args.no_fusion:
         cmd += ["--no-fusion"]
-    cmd += ["--n-ubatch", str(args.ubatch)]
+    if args.ubatch > 0:
+        cmd += ["--n-ubatch", str(args.ubatch)]
+    for extra in args.extra.split():
+        cmd.append(extra)
     print("  starting:", " ".join(cmd), flush=True)
     p = subprocess.Popen(cmd, stdout=open(args.log, "w"), stderr=subprocess.STDOUT)
     try:
@@ -153,10 +156,11 @@ def main():
     ap.add_argument("--kv", default="bf16")
     ap.add_argument("--host-kv-gb", type=int, default=8)
     ap.add_argument("--draft-n", type=int, default=7)
-    ap.add_argument("--ubatch", type=int, default=1024)
+    ap.add_argument("--ubatch", type=int, default=0)
     ap.add_argument("--port", type=int, default=18080)
     ap.add_argument("--no-pinned", action="store_true")
     ap.add_argument("--no-fusion", action="store_true")
+    ap.add_argument("--extra", default="", help="space-separated extra flags e.g. '-np 1'")
     ap.add_argument("--prompt-tokens", type=int, default=512)
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--streams", type=int, default=1)

@@ -1,0 +1,17 @@
+{
+  "case": "adaptive_16k_dflash_fixed",
+  "dflash": true,
+  "draft_n": 7,
+  "streams": 1,
+  "prompt_tokens": 8192,
+  "max_tokens": 64,
+  "boot_s": 9.67,
+  "wall_s": 9.16,
+  "ttft_s": 8.079,
+  "decode_s": 1.082,
+  "in_tokens": 5960,
+  "out_tokens": 64,
+  "decode_tok_s_per_stream": 59.17,
+  "agg_decode_tok_s": 59.17,
+  "gpu_temp_c": 46
+}

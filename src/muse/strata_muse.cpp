@@ -11,6 +11,7 @@
 #include "common.h"
 #include "arg.h"
 
+#include <cuda_runtime.h>
 #include <deque>
 #include <algorithm>
 #include <chrono>
@@ -56,7 +57,7 @@ struct MuseOptions {
     int host_kv_gb = 8;
     int n_parallel = 1;
     int draft_n = 0; // 0 = concurrency-aware dynamic width (ported from 1CatRT #1954)
-    int n_ubatch = 2048;
+    int n_ubatch = 0; // 0 = V100 adaptive (3072 for ≤32k or quantized KV; 1024 for 262k bf16)
     bool flash_attn = true;
     int bench_pp = 0;
     int bench_tg = 0;
@@ -254,17 +255,51 @@ int run_benchmark(const MuseOptions & o) {
             }
             std::vector<llama_token> generated;
             generated.reserve(tg);
+            double getlogits_s = 0.0;
+            double argmax_s = 0.0;
+            double sample_s = 0.0;
+            double decode_s_loop = 0.0;
+            double sync_s = 0.0;
             auto td0 = clock_t::now();
             for (int i = 0; i < tg; ++i) {
-                llama_token id = llama_sampler_sample(smpl, ctx, -1);
-                generated.push_back(id);
+                auto ts = clock_t::now();
+                llama_token id;
+                if (o.bench_perf) {
+                    const float * logits = llama_get_logits_ith(ctx, -1);
+                    getlogits_s += seconds(ts, clock_t::now());
+                    auto ta = clock_t::now();
+                    id = 0;
+                    float best = logits[0];
+                    const int nv = llama_vocab_n_tokens(llama_model_get_vocab(model));
+                    for (int j = 1; j < nv; ++j) {
+                        if (logits[j] > best) { best = logits[j]; id = j; }
+                    }
+                    argmax_s += seconds(ta, clock_t::now());
+                } else {
+                    id = llama_sampler_sample(smpl, ctx, -1);
+                    sample_s += seconds(ts, clock_t::now());
+                }
                 if (i + 1 < tg) {
                     llama_batch b = llama_batch_get_one(&id, 1);
+                    auto tdec = clock_t::now();
                     if (llama_decode(ctx, b) != 0) {
                         std::fprintf(stderr, "strata-muse: decode failed at %d\n", i);
                         break;
                     }
+                    decode_s_loop += seconds(tdec, clock_t::now());
+                    if (o.bench_perf) {
+                        auto tsync = clock_t::now();
+                        cudaDeviceSynchronize();
+                        sync_s += seconds(tsync, clock_t::now());
+                    }
                 }
+            }
+            if (o.bench_perf) {
+                std::fprintf(stderr, "STRATA_MUSE_SPLIT getlogits_ms=%.2f argmax_ms=%.2f sample_ms=%.2f "
+                        "decode_ms=%.2f sync_ms=%.2f calls=%d\n",
+                        getlogits_s * 1000.0 / tg, argmax_s * 1000.0 / tg,
+                        sample_s * 1000.0 / tg, decode_s_loop * 1000.0 / tg,
+                        sync_s * 1000.0 / tg, tg);
             }
             auto td1 = clock_t::now();
             tg_s += seconds(td0, td1);
@@ -332,8 +367,18 @@ int main(int argc, char ** argv) {
         store.push_back(v);
         server_argv.push_back(const_cast<char *>(store.back().c_str()));
     };
+    // Adaptive V100 ubatch: each ubatch pays one IQ->FP16 weight dequantization pass,
+    // so larger ubatch raises prefill (+32% at 4096). Must leave room for 10 GiB GPU
+    // weights, global KV (3.25 GiB at 262k bf16), and 1.78 GiB DFlash-2 draft.
+    const ggml_type g_kv = kv_type(o.kv);
+    const ggml_type s_kv = o.kv_swa.empty() ? g_kv : kv_type(o.kv_swa);
+    const bool qkv = ggml_is_quantized(g_kv) || ggml_is_quantized(s_kv);
+    const bool draft = !o.dflash.empty();
+    const int ubatch = o.n_ubatch > 0 ? o.n_ubatch
+                     : (!qkv && (o.ctx >= 131072 || draft)) ? 1024
+                     : (draft ? 2048 : 3072);
     add2("-c", std::to_string(o.ctx));
-    add2("-ub", std::to_string(o.n_ubatch));
+    add2("-ub", std::to_string(ubatch));
     add2("-ngl", std::to_string(o.ngl));
     if (!o.model.empty()) add2("-m", o.model);
     add2("-ctk", o.kv);
@@ -374,5 +419,8 @@ int main(int argc, char ** argv) {
 
     server_argv.insert(server_argv.end(), passthrough.begin(), passthrough.end());
 
+    if (std::getenv("STRATA_MUSE_DEBUG_ARGS")) {
+        for (const char * a : server_argv) std::fprintf(stderr, "strata-muse argv: %s\n", a);
+    }
     return llama_server((int) server_argv.size(), server_argv.data());
 }

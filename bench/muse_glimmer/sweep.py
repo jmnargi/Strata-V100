@@ -72,7 +72,7 @@ def main():
     ap.add_argument("--pause", type=int, default=120,
                     help="seconds to let the V100 cool down between runs (default 120)")
     ap.add_argument("--preset", default="quick",
-                    choices=["quick", "full", "context", "hostkv", "env", "kv", "combo", "final16k"])
+                    choices=["quick", "full", "context", "hostkv", "env", "kv", "combo", "final16k", "chunk"])
     args = ap.parse_args()
 
     if args.preset == "quick":
@@ -143,6 +143,14 @@ def main():
             for chunk in (512, 1024, 2048, 4096):
                 configs.append(dict(name=f"{label}-c{chunk}", ctx=16384, kv="f16",
                                     pp=4096, tg=32, chunk=chunk, env=env))
+    elif args.preset == "chunk":
+        configs = [
+            dict(name="bf16-16k-c1024", ctx=16640, kv="bf16", pp=16384, tg=64, chunk=1024),
+            dict(name="bf16-16k-c2048", ctx=16640, kv="bf16", pp=16384, tg=64, chunk=2048),
+            dict(name="bf16-16k-c3072", ctx=16640, kv="bf16", pp=16384, tg=64, chunk=3072),
+            dict(name="bf16-16k-c4096", ctx=16640, kv="bf16", pp=16384, tg=64, chunk=4096),
+            dict(name="q8_0-16k-c4096", ctx=16640, kv="q8_0", pp=16384, tg=64, chunk=4096),
+        ]
     else:  # full
         configs = []
         for kv in ("f16", "bf16", "q8_0", "q4_1"):

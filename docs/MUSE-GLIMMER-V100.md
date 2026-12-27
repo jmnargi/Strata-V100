@@ -45,7 +45,7 @@ Strata's own static ggml-cpu build. The `strata` launcher registers `muse-glimme
 
 ```bat
 strata-muse --model K:\AIModels\Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf ^
-  --ctx 262144 --kv bf16 --ngl 99 --n-ubatch 1024 --host-kv-gb 16 --port 8080
+  --ctx 262144 --kv bf16 --ngl 99 --host-kv-gb 16 --port 8080
 ```
 
 or via the Strata launcher:

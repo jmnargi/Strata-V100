@@ -93,6 +93,33 @@ because weight bandwidth dominates.
 
 `--no-pinned` gives **+24% decode** with only −4.7% prefill at 16k (120 s cooled A/B).
 
+### 4.2b Chunk / ubatch sweep — biggest prefill win (cooled, `ctx=16640`, `pp=16384`, `tg=64`, bf16 KV)
+
+| `--bench-chunk` / `-ub` | Prefill tok/s | Decode tok/s | GPU temp |
+| ---: | ---: | ---: | ---: |
+| 512 | 739.71 | 23.18 | 51 °C |
+| 1024 | 952.46 | **24.50** | 53 °C |
+| 2048 | 1121.35 | 21.24 | 52 °C |
+| **3072** | 1138.92 | 24.28 | 51 °C |
+| **4096** | **1260.28** | 16.90 | 51 °C |
+| 4096 (q8_0 KV) | 1239.68 | 17.61 | 51 °C |
+
+Nsight Systems profiling (`nsys_decode.sqlite`, `pp=1024, chunk=512`) explains why: **~580 ms of
+`dequantize_block_iq3_s/iq3_xxs/q3_K/...` kernels + ~588 ms `cutlass_70_tensorop_s884gemm_f16`**.
+On Volta with ubatch ≥ 64, llama.cpp dequantizes IQ weights to FP16 once per ubatch before cuBLAS HMMA;
+larger ubatch amortizes that dequantization across more prompt tokens (+32% prefill at 4096 vs 1024),
+but inflates the reserved compute buffer (1.63 GiB at 2048, ~3.2 GiB at 4096), which hurts decode.
+**Adaptive V100 ubatch** is now built into `strata-muse`: 3072 for ≤32k ctx or quantized global KV,
+1024 for 262k bf16 KV (fits 15.36 / 16.24 GiB), 1024 when DFlash-2 is loaded with bf16 KV
+(leaves 1.78 GiB for the draft), 2048 with DFlash-2 + quantized KV. Explicit `--n-ubatch` overrides.
+
+Compiled `-DGGML_CUDA_FORCE_MMQ` (fused DP4A MMQ, no FP16 weight temporaries) was A/B tested
+(`ab_mmq.csv`, cooled): **601.58 vs 1076.86 tok/s prefill** and **16.17 vs 21.64 tok/s decode**
+at `pp=4096, chunk=1024` — much slower on Volta, so the dequant+HMMA path is kept.
+`GGML_CUDA_GRAPH_OPT=1` (`ab_env2.csv`, cooled): 956.90 vs 952.11 tok/s prefill, 24.47 vs 24.46 tok/s
+decode — neutral. Decode-only (`pp=0, tg=64`) is 33.28–33.35 tok/s with or without `--no-pinned`;
+the `--no-pinned` gain appears only in mixed prefill+decode runs via host compute-buffer layout.
+
 ### 4.3 262k context allocation smoke test (`ctx=262144`, `pp=4096`, `tg=32`, `chunk=2048`, bf16 KV)
 
 - Prefill **1398.02 tok/s**, decode **17.36 tok/s**, GPU 40 °C, **rc=0**.
@@ -133,9 +160,21 @@ tracking on Volta WDDM; disabling them removes the host-buffer path on decode.
 | `base_s4` | 4 | no | 3,512 | 5.03 | 21.75 | 86.99 | 47 °C |
 | `dflash_s4` | 4 | K=7 | 3,512 | 5.94 | **30.00** | **120.01** | 45 °C |
 
-DFlash-2 `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (1.88 GB) gives **1.98× decode** on one stream and
-**+38% aggregate** at 4 streams. Boot +1.9 s, TTFT +1.1 s (draft load). Concurrency-aware draft width
-(7 / 4 / 3 by stream bucket) is wired from 1CatRT #1954.
+Second cooled round (`serve_ab2.log` / `adaptive.log`, 16k bf16, `-np 1` or adaptive ubatch):
+
+| Case | `-ub` | DFlash-2 | TTFT (s) | Decode tok/s | Finding |
+| --- | ---: | --- | ---: | ---: | --- |
+| `np1_base` (`-np 1`) | 1024 | no | 6.97 | 33.52 | +2.8% vs 4 slots |
+| `adaptive_16k` | **3072** | no | **6.23** | 32.72 | **−10.6% TTFT** |
+| `adaptive_262k_bf16` | **1024** | no | **7.03** | 32.75 | headline 262k bf16 config fits & serves |
+| `adaptive_16k_dflash` | 1024 | K=7 | 8.08 | 59.17 | fits draft + bf16 KV |
+| `dflash_n10` | 1024 | K=10 | 8.16 | 58.42 | wider draft lowers acceptance |
+| `dflash_n15` | 1024 | K=15 | 8.14 | 63.40 | ≈ K=7 |
+| `ngram_dflash` | 1024 | K=7 + ngram-mod(16) | 8.07 | 45.18 | chaining slower on V100 |
+
+DFlash-2 `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (1.88 GB) gives **~2× decode** on one stream and
+**+38% aggregate** at 4 streams; **K=7 is optimal** on this V100/workload. Boot +1.9 s, TTFT +1.1 s
+(draft load). Concurrency-aware draft width (7 / 4 / 3 by stream bucket) is wired from 1CatRT #1954.
 
 ---
 
@@ -177,7 +216,8 @@ like 1CatRT's `TieredKvShared`; true active host paging would be the next engine
 4. **Concurrency-aware DFlash-2 width** (7/4/3) + VRAM budget diagnostics: 1CatRT PR #1954 / #2239.
 5. **V100 tuned defaults** in `src/muse/strata_muse.cpp`: SM70 FA quant build
    `GGML_CUDA_FA_QUANTS=f16-f16;bf16-bf16;q8_0-q8_0;q4_1-q4_1`, `--no-pinned` / `--no-fusion`,
-   `--host-kv-gb`, `-ub 1024` to cap the 1.63 GiB compute buffer at 262k ctx.
+   `--host-kv-gb`, and **adaptive V100 ubatch** (3072 for ≤32k ctx or quantized KV; 1024 for
+   262k bf16 or bf16+DFlash-2; 2048 for DFlash-2 + quantized KV) from the ubatch/dequant sweep.
 6. **Strata family registration & build integration**: `include/strata/artifact/model_family.hpp`
    (`muse-glimmer`), `src/program/generate.cpp` dispatch, `src/muse/strata_muse_launch.cpp`,
    `CMakeLists.txt` (`STRATA_MUSE_GLIMMER`), `src/muse/CMakeLists.txt`, `third_party/llama.cpp/tools/ui/`
@@ -187,22 +227,30 @@ like 1CatRT's `TieredKvShared`; true active host paging would be the next engine
 
 ## 8. Recommended configurations
 
-- **262k context, full GPU weights, bf16 KV (user's preference):**
+- **262k context, full GPU weights, bf16 KV (user's preference, adaptive `-ub 1024`):**
   ```
-  strata-muse --model <IQ3_S.gguf> --ctx 262144 --kv bf16 --ngl 99 --n-ubatch 1024 --host-kv-gb 16 --port 8080
+  strata-muse --model <IQ3_S.gguf> --ctx 262144 --kv bf16 --host-kv-gb 16 --port 8080
   ```
-  Fits 15.36 / 16.24 GiB CUDA0 VRAM; best prefill (~1400 tok/s at short prompts).
-- **Best decode / serving throughput (16k ctx):**
+  Fits 15.36 / 16.24 GiB CUDA0 VRAM; TTFT 7.03 s for a ~6k-token prompt, decode 32.75 tok/s.
+- **Fastest prefill (16k ctx, adaptive `-ub 3072`):**
+  `strata-muse --model <IQ3_S.gguf> --ctx 16384 --kv bf16` → 1139 tok/s at 16k prefill,
+  TTFT 6.23 s in serving (−11% vs `-ub 1024`); benchmark peak 1260 tok/s at `-ub 4096`.
+- **Best decode / serving throughput (DFlash-2 K=7, adaptive `-ub 1024`):**
   ```
   strata-muse --model <IQ3_S.gguf> --dflash <dflash-Q4_K.gguf> --draft-n 7 \
-    --ctx 16384 --kv bf16 --n-ubatch 1024 --no-pinned --host-kv-gb 16
+    --ctx 16384 --kv bf16 --no-pinned --host-kv-gb 16
   ```
-  DFlash-2 ≈ 64 tok/s single stream; `--no-pinned` adds ~24% to base decode at ~15–20% prefill cost.
-- **Maximum context headroom for concurrency (q8_0 KV):**
-  `--kv q8_0` halves global KV (1.63 GiB at 262k), freeing ~1.6 GiB for larger ubatch or draft weights.
+  DFlash-2 ≈ 59–64 tok/s single stream, 120 tok/s at 4 streams; `--no-pinned` adds ~24% to
+  base decode in mixed prefill+decode at ~5–15% prefill cost.
+- **262k with more prefill headroom (q8_0 KV, adaptive `-ub 3072`):**
+  `--kv q8_0` halves global KV (1.63 GiB at 262k), freeing ~1.6 GiB for a 3× larger ubatch →
+  TTFT 6.24 s at 6k prompt (vs 7.03 s bf16/1024) and 1240 tok/s prefill at 16k.
 
 ## 9. Raw artifacts
 
 `results_quick.csv`, `results_kv.csv`, `results_env.csv`, `results_hostkv.csv`,
-`results_final16k.csv`, `serve_base_s1.json`, `serve_dflash_s1.json`, `serve_base_s4.json`,
-`serve_dflash_s4.json`, and the corresponding `.log` files in `bench/muse_glimmer/`.
+`results_final16k.csv`, `results_chunk.csv`, `ab_mmq.csv`, `ab_env2.csv`,
+`serve_base_s1.json`, `serve_dflash_s1.json`, `serve_base_s4.json`, `serve_dflash_s4.json`,
+`serve_np1.json`, `serve_dflash_n10.json`, `serve_dflash_n15.json`, `serve_ngram.json`,
+`serve_adaptive_16k.json`, `serve_adaptive_16k_dflash.json`, `serve_adaptive_262k_bf16.json`,
+`serve_adaptive_262k_q8.json`, and the corresponding `.log` / `.sqlite` files in `bench/muse_glimmer/`.
