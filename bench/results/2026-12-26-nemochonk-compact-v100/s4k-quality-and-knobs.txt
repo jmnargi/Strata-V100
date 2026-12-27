@@ -1,0 +1,10 @@
+Compact-S4K-B (config B, --orig-dir) quality vs original Compact (ncx golden, docs/NVIDIA_V100.md logits):
+  top1 agreement: 47/64 (73.4%) at 64 positions, 124/160 (77.5%) at 160 positions
+  top5 overlap: 0.797 / 0.815
+  mean symKL(top64 + OTHER): 0.345 / 0.307
+  trunk quant SNR (vs BF16 origin): 20.6 dB (relL2 0.093 on repacked S8_K tensors)
+Grouped DP4A X8 (NCX_GROUPED_DP4A=1) rejected: 65K prefill 1108 vs 1017 tok/s (+9%)
+  but top1 agreement 7/64 (10.9%), 25/160 (15.6%), mean KL 11.5-12.4.
+CPU expert threads: 8 vs 6 on Ryzen 5 3600 (6C/12T): 4K-context decode +9%
+  (21.01 -> 22.96 on Compact, 23.99 -> 25.8 on S4K-B), but short 64-token decode
+  regresses 29.90 -> 22.13; 6 threads stays the default, --cpu-experts 8 is opt-in for long chat.

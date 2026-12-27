@@ -478,6 +478,8 @@ def main() -> None:
             # Copy Sections 2, 3, 4, 5 verbatim (preserving relative order & alignment)
             new_sec_off = list(sec_off)
             new_sec_len = list(sec_len)
+            new_sec_off[0] = 0
+            new_sec_len[0] = PAGE_ALIGN
             new_sec_off[1] = PAGE_ALIGN
             new_sec_len[1] = new_sec1_len
 
@@ -491,15 +493,12 @@ def main() -> None:
                 copy_range(sf, df, sec_off[si], sec_len[si])
                 cur_file_off += sec_len[si]
 
-            # Write updated Section 0 (zstd manifest) at end of file
-            cur_file_off = align_up(cur_file_off, PAGE_ALIGN)
-            if df.tell() < cur_file_off:
-                df.write(bytes(cur_file_off - df.tell()))
+            # Write updated Section 0 (zstd manifest) into the reserved first 16 KiB page (ncx requires sec0 at offset 0).
             manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
             manifest_zst = zstd_compress(manifest_bytes, level=3)
             new_sec0_len = align_up(len(manifest_zst), PAGE_ALIGN)
-            new_sec_off[0] = cur_file_off
-            new_sec_len[0] = new_sec0_len
+            assert len(manifest_zst) <= PAGE_ALIGN, "repacked Section 0 manifest exceeds one 16 KiB page"
+            df.seek(0)
             df.write(manifest_zst)
             if new_sec0_len > len(manifest_zst):
                 df.write(bytes(new_sec0_len - len(manifest_zst)))

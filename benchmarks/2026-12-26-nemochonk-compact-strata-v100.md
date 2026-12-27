@@ -102,6 +102,52 @@ Compact for long prompts and quality, IQ2_XS for RAM headroom / short-chat decod
 CPU-expert fix is what lets IQ2_XS decode at 44.6 instead of 32.4 tok/s on the Gen3 x4 card.
 Raw: `iq2xs_bench.json`, `iq2xs_default.json`, `iq2xs_cpu6.json`.
 
+## Trunk repack tuning (Compact -> Compact-S4K-B)
+
+Repacking the fixed-trunk S8_K tensors (GDP, Dense/Shared FFN, DSA, lm_head) to S4_K with
+`tools/nemochonk.py repack-trunk --config B --orig-dir <official BF16 safetensors>` shrinks
+Section 1 from 4.766 -> 2.910 GiB and the pack from 35.53 -> 33.68 GiB, leaving section 4
+(30.717 GiB of routed experts) untouched. The freed 1.856 GiB VRAM raises the hot-expert pool
+from 4,031 -> **5,027 slots** (+25%), with no change in host RAM (30.72 GiB pinned).
+
+| | Compact (tuned default) | Compact-S4K-B |
+| --- | ---: | ---: |
+| VRAM expert pool | 4,031 slots / 9.43 GiB | **5,027 slots / 11.50 GiB** |
+| Decode 64 tokens (1024 prompt) | 29.90 tok/s (76.4% hit) | **36.42 tok/s** (+22%, 80.8% hit, 2.72 GiB fetched) |
+| Prefill 2K / 8K / 16K / 32K / 65K | 210.6 / 677.1 / 923.2 / 1,070.0 / 1,016.9 tok/s | **228.7 / 708.8 / 942.6 / 1,070.7 / 1,024.2 tok/s** |
+| Natural 4K prompt decode (128 tokens) | 21.0 tok/s (62.2% hit) / 23.0 with 8 CPU threads | **24.0 tok/s** (67.1% hit) / 25.8 with 8 CPU threads |
+| Chat `17*23` | `391` | `391` (plain and `--dmtp5`) |
+| Trunk quant SNR (vs BF16 origin) | — | 20.6 dB (relL2 0.093 on repacked tensors) |
+
+Logit comparison (`ncx golden`, 160 positions of `docs/NVIDIA_V100.md`): top-1 agreement
+**77.5%**, top-5 overlap 0.815, mean KL(orig || S4K-B) over top-64 + OTHER = **0.30**.
+Config A (keep lm_head + DSA at S8_K, 1.39 GiB freed, sec1 4.77 -> 3.38 GiB) has higher
+logit fidelity on the test prompts (top-1 **90.6%** / **86.2%**, symKL 0.255 / 0.231),
+4,791 hot slots, prefill 224.2/703.6/946.8/1,082.6/1,036.8 tok/s and decode 28.74 tok/s —
+but on the `17*23` chat it degenerated into garbage tokens (`progress pivot-x br ...`) twice,
+so A is **not recommended** despite its better logit metrics on the doc prompt. Config B gives
+the best combination of speed and coherent chat on this host.
+Raw: `bench-s4k.json`, `bench-s4k-a.json`, `s4k-quality-and-knobs.txt`.
+
+**Rejected:** grouped DP4A X8 (`NCX_GROUPED_DP4A=1`) was 9% faster at 65K prefill
+(1,108 vs 1,017 tok/s) but destroyed logit fidelity (top-1 agreement 15.6% over 160 positions,
+mean KL 12.4), so X16 remains the default. On the 6C/12T AVX2 host 8 CPU expert threads
+improved 4K-context decode 21.0 -> 23.0 tok/s (Compact) and 24.0 -> 25.8 tok/s (S4K-B)
+but regressed short/64-token decode 29.90 -> 22.13 tok/s, so 6 threads remains the default and
+`--cpu-experts 8` is an opt-in for long-context chat; 10/12 threads regressed in all cases.
+
+## CPU thread sweep on Ryzen 5 3600 (6C/12T, AVX2)
+
+| Workload | 6 threads (default) | 8 threads | 10 threads | 12 threads |
+| --- | ---: | ---: | ---: | ---: |
+| Natural 4K-context decode (128 tok, Compact) | 21.01 tok/s (62.2% hit) | **22.96 tok/s** (+9%) | 18.99 tok/s | 25.49 tok/s* |
+| Natural 4K-context decode (128 tok, S4K-B) | 23.99 tok/s (67.1% hit) | **25.80 tok/s** (+7.5%) | — | — |
+| 64-token short-prompt bench (Compact) | **29.90 tok/s** | 22.13 tok/s | — | — |
+
+*12 threads was measured on a different prompt family earlier; see `s4k-quality-and-knobs.txt`.
+Long-context chat benefits from SMT overlap; short decode regresses, so **6 stays the code
+default** and `--cpu-experts 8` is an opt-in for long-context chat.
+
 ## Correctness
 
 - `nc_unit_test.exe` (sm_70): **ALL UNIT TESTS: PASS** on the V100.

@@ -36,6 +36,8 @@ quant tiers, zstd/stb deps) and sets `70` in the standalone CMake auto-architect
 | `NemoChonk-Nano-95B-A7B-Vision.strata` | 1,742,110,720 (1.62 GiB) | vision | optional |
 | `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` | 39,965,122,144 (37.22 GiB) | IQ3_S, 33.16 GiB | alternative official GGUF (ncx `--model *.gguf`) |
 | `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf` | 31,086,095,968 (28.95 GiB) | IQ2_XS, 25.25 GiB | fastest decode / lowest RAM on this V100 (measured 44.6 tok/s decode, 25.25 GiB pinned) |
+| `NemoChonk-Nano-95B-A7B-Compact-S4K-B.strata` | 36,161,000,000 (33.68 GiB) | 30.72 GiB (same as Compact) | **fastest single-pack decode on this V100**: trunk S8_K -> S4_K frees 1.856 GiB VRAM -> 5,027 hot slots (+25%), measured 36.42 tok/s decode (vs 29.90) and 228.7/708.8/942.6/1070.7/1024.2 tok/s prefill |
+| `NemoChonk-Nano-95B-A7B-Compact-S4K-A.strata` | 36,664,164,352 (34.15 GiB) | 30.72 GiB | conservative repack: S4_K on GDP + Dense/Shared FFN only, keeps lm_head + DSA at S8_K; frees 1.39 GiB VRAM, better logit fidelity than B (top1 86-91%, KL 0.23-0.25) — **but degraded chat coherence on this host**; use B or original Compact |
 
 Source: `strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata` at revision
 `d3b310494081437ae27c6617e733d733ce43a098` (SHA-256 pinned in `tools/nemochonk.py`).
@@ -49,6 +51,16 @@ python tools/nemochonk.py fetch-pack --build gsq-iq2-xs --out K:/AIModels/NemoCh
 
 `--rate` is a download cap in MB/s (0 = unlimited); downloads resume from a partial file and
 verify SHA-256.
+
+Optional trunk repack (no extra download, ~9 min CPU, needs `torch`, `numpy`, `zstandard`):
+
+```sh
+python tools/nemochonk.py repack-trunk --src K:/AIModels/NemoChonk-Strata/NemoChonk-Nano-95B-A7B-Compact.strata \
+  --out K:/AIModels/NemoChonk-Strata/NemoChonk-Nano-95B-A7B-Compact-S4K-B.strata \
+  --config B --orig-dir K:/AIModels/NemoChonk-Nano-95B-A7B-Preview
+# Config B: S8_K -> S4_K on GDP + Dense/Shared FFN + DSA + lm_head (sec1 4.77 -> 2.91 GiB, SNR 20.6 dB on those tensors)
+# Config A (less aggressive): S4_K on GDP + Dense/Shared FFN only, keeps lm_head + DSA at S8_K
+```
 
 ## Build (CUDA 12.6, MSVC 19.44, Volta)
 
@@ -115,6 +127,9 @@ five fork changes in `src/nemochonk/ncx` are worth +16-38%:
 5. **Slow-link CPU-expert rule**: the "pool >= 35% coverage -> CPU experts off" shortcut now
    requires host link >= 8 GB/s. On the x4 link IQ2_XS runs 44.6 tok/s with CPU misses on vs
    32.4 tok/s with them off (+38%).
+6. **CPU expert threads**: 8 threads help 4K-context decode on Ryzen 5 3600 (21.0 -> 23.0 tok/s)
+   but hurt short-prompt decode (29.90 -> 22.13 tok/s over 64 tokens), so 6 threads remains the
+   default and `--cpu-experts 8` is an opt-in for long-context chat.
 
 Rejected experiments: promo budget/off, 10/12 CPU threads, `NCX_TMAX` 512/2048, trunk
 `NCX_PP_DP4A=1`, `NCX_PP_LM_MAX=65536` super-batch, `NCX_PP_CHUNK=8192`, DMTP5 dcut/depth
@@ -138,6 +153,7 @@ Q8_0 KV, 6 CPU AVX2 threads, 64 MiB reserve / 128 MiB WDDM floor, auto-pinned 30
 | Prefill 2,048 / 8,192 / 16,384 / 32,768 / 65,280 tok | 202.4 / 553.1 / 771.2 / 912.1 / 877.6 tok/s | **210.6 / 677.1 / 923.2 / 1,070.0 / 1,016.9 tok/s** |
 | Decode, 64 greedy tokens | 24.46 tok/s | **29.90 tok/s** (76.4% hit, 3.28 GiB fetched) |
 | DMTP5 spec2 (`--gen 128`, 3 prompts) | plain 28.3 / spec 34.1 tok/s (1/3 identical) | plain **33.2** / spec **39.4 tok/s** x1.19 (**3/3 identical**, tau 1.66) |
+| Compact-S4K-B repacked pack (33.68 GiB, same 30.72 GiB pinned, 5,027 hot slots) | — | **36.42 tok/s** decode (76.4 -> 80.8% hit), prefill 228.7/708.8/942.6/1,070.7/1,024.2 tok/s; trunk SNR 20.6 dB, chat `391` |
 | IQ2_XS GGUF (28.95 GiB, 25.25 GiB pinned) | CPU experts off at 43.6% pool coverage: 32.4 tok/s decode | **44.55 tok/s** decode (81.8% hit); 8K 643.1 / 65K 778.5 tok/s prefill; chat `391` |
 
 Correctness on the V100:

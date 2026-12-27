@@ -724,6 +724,16 @@ def cmd_build_native(a) -> int:
     return 0
 
 
+def cmd_repack_trunk(a) -> int:
+    """Run the vendored upstream trunk repacker: S8_K fixed trunk tensors -> S4_K / S3_K / MXFP4."""
+    script = ROOT / "src" / "nemochonk" / "ncx" / "tools" / "repack_ncx_trunk.py"
+    cmd = [sys.executable, str(script), "--src", str(Path(a.src).resolve()), "--out", str(Path(a.out).resolve()),
+           "--config", a.config, "--device", a.device]
+    if a.orig_dir:
+        cmd += ["--orig-dir", str(Path(a.orig_dir).resolve())]
+    return run(cmd)
+
+
 def cmd_doctor(a) -> int:
     print("python:", sys.executable, sys.version.split()[0])
     for mod in ("torch", "mistral_common", "safetensors", "numpy"):
@@ -849,7 +859,7 @@ def build_parser() -> argparse.ArgumentParser:
     fp_.add_argument("--build", choices=sorted([*PACK_BUILDS, *GSQ_BUILDS]), default="compact",
                      help="compact/ultra .strata pack or gsq-iq2-xs GGUF")
     fp_.add_argument("--out", default=str(DEFAULT_PACKS))
-    fp_.add_argument("--rate", type=float, default=0.0, help="download rate limit in MB/s (0 = unlimited)")
+    fp_.add_argument("--rate", type=float, default=20.0, help="download rate limit in MB/s (default 20 to avoid game lag; 0 = unlimited)")
     fp_.add_argument("--no-aux", action="store_true", help="skip the DMTP5 and Vision shards")
     fp_.add_argument("--no-tokenizer", action="store_true")
     fp_.add_argument("--no-verify", action="store_true", help="skip the SHA-256 checks")
@@ -864,6 +874,15 @@ def build_parser() -> argparse.ArgumentParser:
     bn.add_argument("--targets", default="ncx,nc_unit_test,strata-nemochonk")
     bn.add_argument("--configure-only", action="store_true")
     bn.set_defaults(func=cmd_build_native)
+
+    rg_ = sub.add_parser("repack-trunk", help="repack Compact/Ultra S8_K trunk tensors (S4_K/S3_K/MXFP4) to free VRAM for the expert pool")
+    rg_.add_argument("--src", required=True, help="source .strata pack (Compact or Ultra)")
+    rg_.add_argument("--out", required=True, help="output .strata pack path")
+    rg_.add_argument("--config", choices=["A", "B", "C", "MX"], required=True,
+                     help="A: S4_K GDP+Dense+Shared; B: S4_K all fixed S8_K; C: S3_K all; MX: MXFP4 all")
+    rg_.add_argument("--orig-dir", default="", help="original BF16 safetensors dir (avoids S8_K double-quant); needs torch/numpy/zstandard")
+    rg_.add_argument("--device", default="cpu", help="torch device (default cpu; needs a CUDA torch build for cuda:0)")
+    rg_.set_defaults(func=cmd_repack_trunk)
 
     d = sub.add_parser("doctor", help="print toolchain and device checks")
     d.add_argument("--llama-dir")
