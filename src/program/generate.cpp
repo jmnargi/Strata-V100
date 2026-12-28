@@ -5114,6 +5114,11 @@ int main(int argc, char** argv) {
                          (int) strata::kernels::kVerifyMaxT);
             return 2;
         }
+        if (o.dflash2_block > 0 && o.spec < o.dflash2_block) {
+            std::fprintf(stderr, "strata generate: WARNING: --spec %d is smaller than --dflash2-block %d; "
+                                 "only %d of %d draft proposals will be verified per window (recommend --spec %d)\n",
+                         o.spec, o.dflash2_block, o.spec - 1, o.dflash2_block - 1, o.dflash2_block);
+        }
     }
     if (o.spec_long_ctx > 0 && o.batch > 0) {
         std::fprintf(stderr, "strata generate: --spec-long-ctx cannot be combined with --batch "
