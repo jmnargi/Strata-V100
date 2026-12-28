@@ -1,0 +1,17 @@
+{
+  "case": "k4_nmin2",
+  "dflash": true,
+  "draft_n": 4,
+  "streams": 1,
+  "prompt_tokens": 8192,
+  "max_tokens": 64,
+  "boot_s": 9.72,
+  "wall_s": 8.98,
+  "ttft_s": 8.038,
+  "decode_s": 0.942,
+  "in_tokens": 5960,
+  "out_tokens": 64,
+  "decode_tok_s_per_stream": 67.96,
+  "agg_decode_tok_s": 67.96,
+  "gpu_temp_c": 49
+}

@@ -1,0 +1,18 @@
+{
+  "case": "s8_k3_np8",
+  "dflash": true,
+  "draft_n": 3,
+  "streams": 8,
+  "prompt_tokens": 512,
+  "max_tokens": 64,
+  "boot_s": 9.61,
+  "wall_s": 9.31,
+  "ttft_s": 6.39,
+  "decode_s": 3.089,
+  "in_tokens": 4120,
+  "out_tokens": 512,
+  "decode_tok_s_per_stream": 20.72,
+  "repeat_ttft_s": [],
+  "agg_decode_tok_s": 165.77,
+  "gpu_temp_c": 45
+}

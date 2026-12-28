@@ -1,0 +1,18 @@
+{
+  "case": "final_dflash_k4_np1",
+  "dflash": true,
+  "draft_n": 0,
+  "streams": 1,
+  "prompt_tokens": 8192,
+  "max_tokens": 64,
+  "boot_s": 9.64,
+  "wall_s": 9.02,
+  "ttft_s": 7.976,
+  "decode_s": 1.045,
+  "in_tokens": 5960,
+  "out_tokens": 64,
+  "decode_tok_s_per_stream": 61.24,
+  "repeat_ttft_s": [],
+  "agg_decode_tok_s": 61.24,
+  "gpu_temp_c": 49
+}

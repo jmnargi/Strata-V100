@@ -1,0 +1,5 @@
+batch,chunk,ctx,deterministic,fa,gpu_temp_c,kv,kv_swa,model,name,ngl,pp,pp_ms,pp_tok_s,rc,rep,restore_s,save_s,state_bytes,stderr_tail,tg,tg_ms_per_tok,tg_tok_s
+,3072,16640,1,1,60,bf16,bf16,K:/AIModels/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf,ub3072-b3072,99,16384,14495.01,1130.32,0,1,0.0000,0.0000,0,,64,42.015,24.18
+16384,3072,16640,1,1,54,bf16,bf16,K:/AIModels/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf,ub3072-b16384,99,16384,14868.80,1101.90,0,1,0.0000,0.0000,0,,64,33.556,30.27
+,4096,16640,1,1,52,bf16,bf16,K:/AIModels/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf,ub4096-b4096,99,16384,13010.70,1259.27,0,1,0.0000,0.0000,0,,64,60.311,16.84
+16384,4096,16640,1,1,51,bf16,bf16,K:/AIModels/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf,ub4096-b16384,99,16384,14529.73,1127.62,0,1,0.0000,0.0000,0,,64,33.901,29.97

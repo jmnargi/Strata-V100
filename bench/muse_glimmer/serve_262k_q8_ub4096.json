@@ -1,0 +1,20 @@
+{
+  "case": "262k_q8_ub4096",
+  "dflash": false,
+  "draft_n": 0,
+  "streams": 1,
+  "prompt_tokens": 4096,
+  "max_tokens": 64,
+  "boot_s": 7.63,
+  "wall_s": 7.43,
+  "ttft_s": 3.572,
+  "decode_s": 1.834,
+  "in_tokens": 3056,
+  "out_tokens": 64,
+  "decode_tok_s_per_stream": 34.89,
+  "repeat_ttft_s": [
+    0.186
+  ],
+  "agg_decode_tok_s": 34.89,
+  "gpu_temp_c": 47
+}
