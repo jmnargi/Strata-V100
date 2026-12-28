@@ -144,3 +144,61 @@ Serving uses Strata's own server (`serve/server.py --engine strata`) and Strata 
 See [`bench/muse_glimmer/REPORT.md`](../bench/muse_glimmer/REPORT.md) for the exhaustive
 trial-and-error, prefill/decode sweeps, KV precision comparisons, V100 env-kernel tuning,
 host-RAM KV offload measurements, and the final recommended configuration.
+
+## Prefill acceleration, quality & tool-calling validation (V100)
+
+Baseline on the native engine (262k context, q8_0 global KV, DFlash-2 K=4): the solo planner
+picked `chunk=256` (its 2.5 GiB headroom rule rejected larger chunks), and a 2,481-token
+prompt prefilled at **389.8 tok/s** — ~3x slower than the llama.cpp path. An `nsys` profile of
+a 2048-token prefill chunk showed that cuBLAS FP16 tensor-core GEMMs
+(`volta_s884gemm_fp16_256x128/128x256`) account for ~78% of GPU kernel time across 3,174
+GEMM calls, tile dequantization (`tiles70::k_dequant`) ~11%, and prefill attention ~4%.
+
+Changes:
+
+1. **Planner chunk scaling** (`src/glimmer/glimmer_planner.hpp`): added 512 to the solo
+   prefill candidates and replaced the conservative 2.5/6/10 GiB headroom gates with small
+   safety cushions (512 MiB for 1024, 1 GiB for 2048, 4 GiB for 4096); the exact
+   `cand_need <= total_usable_vram` check still guards allocation. At 262k q8_0 KV + DFlash
+   draft on the 16 GB V100 the planner now selects `chunk=2048` automatically (~15.2 GiB).
+2. **Volta tile-dequant pool** (`src/glimmer/glimmer_engine.cu`): the pool auto-expands from
+   32 MiB to 64 MiB (free VRAM >= 512 MiB) or 128 MiB (>= 1 GiB), overridable with
+   `GLIMMER_TILE_POOL_MIB`; pre-SM80 prefill uses the dynamic panel size and rounds tile rows
+   down to a multiple of 256 (cuBLAS tensor-core granularity) instead of 64.
+3. **Vectorized FP16 tile stores** (`src/glimmer/nc_kquant_kernels.cu`): IQ3_S / IQ3_XXS
+   dequantization packs eight values into one aligned 16-byte `uint4` store (`kq_store8_signed`)
+   and marks grid loads `__ldg`. Values are bit-identical; `glimmer_unit_tests` (22/22 on
+   sm_70) and `glimmer_protocol_tests` pass.
+
+Prefill results (2,481-token prompt unless noted; 120 s pauses; 262k q8_0 KV + DFlash K=4):
+
+| Config | Prefill tok/s |
+| --- | ---: |
+| chunk 256 (old auto) | 389.8 |
+| chunk 512 | 659.1 |
+| chunk 1024 | 892.7 |
+| chunk 2048 | 969.5 |
+| chunk 2048 + 64 MiB tile pool | 1,158.6 |
+| chunk 2048 + 128 MiB tile pool (new auto) | **1,205.5** |
+| 4,096-token prompt, new auto | **1,222.5** |
+
+That is a **3.1x prefill speedup**; 64 greedy tokens from the new binary are identical to the
+pre-change binary (`PARITY: IDENTICAL`).
+
+Quality and tool-calling fixes found by testing real prompts with a 16k-token budget:
+
+- **Stop handling** (`serve/server.py`): glimmer templates now put `<|eot|>` and
+  `<|end_of_text|>` in `stop_ids`, so a finished turn reports `finish_reason: "stop"` (was
+  always `"length"`).
+- **Muse dialect** (`serve/muse_dialect.py`, ported from upstream Strata): `GlimmerOutputParser`
+  now parses `to=self` / `to=user` / `to=NAME` channels and translates ATEM tool calls
+  (`<atem:function_calls><atem:invoke name=...><atem:parameter name=...>`) into `tool_call`
+  events with parsed arguments for streaming and non-streaming responses.
+- **Tool history** (`serve/frontend.py`): `openai_to_messages` / `anthropic_to_messages`
+  preserve tool-call ids and resolve `tool_call_id` to the tool name so the template's
+  `<tool_output>` turn renders; flat-tool template adaptation, glimmer capability detection
+  (`supports_tools`, `supports_tool_calls`) and effort mapping (none -> low) added.
+- **Verified**: 6/6 real prompts correct at 16k budget (`17*23=391`, Hamlet author, GCD code,
+  4:45 PM, `PONG`, logic answer); `get_weather(city=Paris)` non-stream, stream, and multi-turn
+  tool-result flow ("The weather in Paris is 20°C and sunny."); existing serve tests plus new
+  `serve/test_glimmer_dialect.py` pass.

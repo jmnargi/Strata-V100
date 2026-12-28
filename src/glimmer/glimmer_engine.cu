@@ -2418,6 +2418,25 @@ struct GlimmerEngine::Impl {
                     }
                 }
             }
+            if (w.sm_major == 7 && w.sm_minor == 0) {
+                // Volta prefill unpacks each weight matrix to FP16 per prefill chunk and runs cuBLAS on
+                // tiles of `tile_deq_panel_bytes`: larger panels mean larger N per GEMM and fewer cublas
+                // launches (the profile of a 2048-token chunk shows 3,174 GEMM calls and ~78% of prefill GPU time).
+                // Expand the 32 MiB default pool when the card has headroom, or by GLIMMER_TILE_POOL_MIB.
+                size_t target_pool = 0;
+                if (const char* env = std::getenv("GLIMMER_TILE_POOL_MIB")) {
+                    const int mib = std::atoi(env);
+                    if (mib >= 32) target_pool = static_cast<size_t>(mib) * kMiB;
+                }
+                size_t free_v = 0, total_v = 0;
+                if (target_pool == 0 && cudaMemGetInfo(&free_v, &total_v) == cudaSuccess) {
+                    if (free_v >= 1024ull * kMiB) target_pool = 128ull * kMiB;
+                    else if (free_v >= 512ull * kMiB) target_pool = 64ull * kMiB;
+                }
+                if (target_pool > 0 && w.tile_deq_pool_bytes < target_pool) {
+                    w.tile_deq_pool_bytes = target_pool;
+                }
+            }
             w.tile_deq_panel_bytes = w.tile_deq_pool_bytes / 2u;
             w.tile_deq_buf = w.alloc<uint8_t>(w.tile_deq_pool_bytes);
             if ((mxfp8::available(w.sm_major, w.sm_minor) || nvfp4lt::available(w.sm_major, w.sm_minor)) &&
@@ -4334,15 +4353,18 @@ struct GlimmerEngine::Impl {
             return;
         }
 
-        // 4c. Pre-SM80 (SM75 / SM70) FP16 Tensor Core tiled prefill (32 MiB double-buffered).
+        // 4c. Pre-SM80 (SM75 / SM70) FP16 Tensor Core tiled prefill (double-buffered panel pool).
         if (w.x_f16_fmt != ActBufFormat::Fp16) {
             kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
             w.x_f16_fmt = ActBufFormat::Fp16;
             w.q8_1_valid = false;
         }
-        int max_tile_rows = static_cast<int>((DeviceWorkspace::kTileDeqPanelBytes / sizeof(__half)) /
-                                             static_cast<size_t>(K));
-        if (max_tile_rows >= 64) max_tile_rows &= ~63;
+        const size_t panel_bytes = w.tile_deq_panel_bytes;
+        int max_tile_rows = static_cast<int>((panel_bytes / sizeof(__half)) / static_cast<size_t>(K));
+        // Match cuBLAS 256-column tile granularity: a 1216-row tile (16 MiB default) leaves a 192-column
+        // tail on every GEMM; 256-aligned panels keep every tile a full tensor-core wave.
+        if (max_tile_rows >= 256) max_tile_rows &= ~255;
+        else if (max_tile_rows >= 64) max_tile_rows &= ~63;
         else if (max_tile_rows >= 16) max_tile_rows &= ~15;
         if (max_tile_rows < 1) {
             throw std::runtime_error("FP16 tile unpack pool too small for K=" + std::to_string(K));
@@ -4352,7 +4374,7 @@ struct GlimmerEngine::Impl {
         for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
             const int tile_n = std::min(max_tile_rows, N - row0);
             auto* panel = reinterpret_cast<__half*>(
-                w.tile_deq_buf + static_cast<size_t>(ti & 1) * DeviceWorkspace::kTileDeqPanelBytes);
+                w.tile_deq_buf + static_cast<size_t>(ti & 1) * panel_bytes);
             const bool deq_ok = tiled86::is_inplace_tiled(mat.sm86_tiled_kind)
                 ? tiled86::launch_dequant_tiled_fp16(mat.sm86_tiled_kind, mat.d_ptr, panel, row0, tile_n, K, w.stream)
                 : (r4_tiled_ptr(mat) != nullptr

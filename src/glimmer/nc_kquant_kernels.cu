@@ -4008,6 +4008,40 @@ __device__ __forceinline__ void kq_store4_signed(DstT* y, uint32_t g, uint8_t si
     }
 }
 
+// Eight consecutive values (two 4-value grid words) as one 16-byte store for FP16 tiles.
+// The prefill path unpacks every weight matrix to FP16 once per chunk, so the scalar 2-byte
+// stores of kq_store4_signed were the bottleneck (~100 GB/s); packing half2 pairs and writing
+// one aligned uint4 makes the store coalesced (lanes 0..3 write a contiguous 64 B line).
+template <typename DstT>
+__device__ __forceinline__ void kq_store8_signed(DstT* y, uint32_t g0, uint8_t s0,
+                                                 uint32_t g1, uint8_t s1, float scale, float fp8_scale) {
+    if constexpr (std::is_same<DstT, __half>::value) {
+        float v[8];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int q = (int)((g0 >> (8 * k)) & 0xFFu);
+            v[k] = scale * (float)((s0 & (1u << k)) ? -q : q);
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int q = (int)((g1 >> (8 * k)) & 0xFFu);
+            v[4 + k] = scale * (float)((s1 & (1u << k)) ? -q : q);
+        }
+        union {
+            __half2 h[4];
+            uint4 u;
+        } pack;
+        pack.h[0] = __floats2half2_rn(v[0], v[1]);
+        pack.h[1] = __floats2half2_rn(v[2], v[3]);
+        pack.h[2] = __floats2half2_rn(v[4], v[5]);
+        pack.h[3] = __floats2half2_rn(v[6], v[7]);
+        *reinterpret_cast<uint4*>(y) = pack.u;
+    } else {
+        kq_store4_signed(y, g0, s0, scale, fp8_scale);
+        kq_store4_signed(y + 4, g1, s1, scale, fp8_scale);
+    }
+}
+
 template <typename DstT>
 __global__ void __launch_bounds__(128, 8)
 k_dequant_iq2xs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb,
@@ -4073,8 +4107,7 @@ k_dequant_iq3xxs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_
     const float scale = d * (0.5f + (float)(aux1 >> 28)) * 0.5f;
     const uint8_t signs = iq::c_ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
     DstT* y = dst + sb * 256 + q_off;
-    kq_store4_signed(y, g0, signs & 0xFu, scale, fp8_scale);
-    kq_store4_signed(y + 4, g1, (signs >> 4) & 0xFu, scale, fp8_scale);
+    kq_store8_signed(y, g0, signs & 0xFu, g1, (signs >> 4) & 0xFu, scale, fp8_scale);
 }
 
 template <typename DstT>
@@ -4092,15 +4125,14 @@ k_dequant_iq3s(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     const uint8_t qh = __ldg(p + 66u + (size_t)ib32);
     const uint32_t i0 = (uint32_t)__ldg(p + 2u + (size_t)(ib32 * 8 + 2 * l))     | (((uint32_t)(qh >> (2 * l))     & 1u) << 8);
     const uint32_t i1 = (uint32_t)__ldg(p + 2u + (size_t)(ib32 * 8 + 2 * l + 1)) | (((uint32_t)(qh >> (2 * l + 1)) & 1u) << 8);
-    const uint32_t g0 = iq::c_iq3s_grid[i0];
-    const uint32_t g1 = iq::c_iq3s_grid[i1];
+    const uint32_t g0 = __ldg(&iq::c_iq3s_grid[i0]);
+    const uint32_t g1 = __ldg(&iq::c_iq3s_grid[i1]);
     const uint8_t sbyte = __ldg(p + 74u + (size_t)(ib32 * 4 + l));
     const uint8_t scb = __ldg(p + 106u + (size_t)(ib32 >> 1));
     const uint8_t sc4 = (ib32 & 1) ? (scb >> 4) : (scb & 0xFu);
     const float scale = d * (1.0f + 2.0f * (float)sc4);
     DstT* y = dst + sb * 256 + q_off;
-    kq_store4_signed(y, g0, sbyte & 0xFu, scale, fp8_scale);
-    kq_store4_signed(y + 4, g1, (sbyte >> 4) & 0xFu, scale, fp8_scale);
+    kq_store8_signed(y, g0, sbyte & 0xFu, g1, (sbyte >> 4) & 0xFu, scale, fp8_scale);
 }
 
 template <typename DstT>
