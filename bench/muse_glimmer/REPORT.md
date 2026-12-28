@@ -300,6 +300,28 @@ like 1CatRT's `TieredKvShared`; true active host paging would be the next engine
 - **262k with more prefill headroom (q8_0 KV, adaptive `-ub 3072`):**
   `--kv q8_0` halves global KV (1.63 GiB at 262k), freeing ~1.6 GiB for a 3× larger ubatch →
   TTFT 6.24 s at 6k prompt (vs 7.03 s bf16/1024) and 1240 tok/s prefill at 16k.
+- **2 × 262k concurrent windows (q8_0 KV, no host offload):**
+  `strata-muse --model <IQ3_S.gguf> --ctx 524288 --kv q8_0 --n-parallel 2` →
+  two 262,144-token slots with `-kvu`, adaptive `-ub 1024`, **60.6 tok/s aggregate**.
+
+## 8b. 262k concurrency & further trials (cooled, 2-min pauses)
+
+| Case | Config | Result |
+| --- | --- | --- |
+| `524k_q8_np2_autoub` | `--ctx 524288 --kv q8_0 --n-parallel 2` (auto `-ub 1024 -kvu`) | **30.27 tok/s/stream, 60.53 agg**, TTFT 1.66 s, 45 °C (verified after adaptive ubatch patch) |
+| `262k_q8_ub4096` | `-c 262144 -kv q8_0 -ub 4096`, 4096-tok prompt | TTFT 3.57 s (~1,148 tok/s incl. tokenization), decode 34.89 tok/s, repeat TTFT **0.186 s** (host-RAM prompt cache) |
+| `524k_q8_np2` | `-c 524288 -kv q8_0 -np 2 -ub 1024` (2 × 262k slots) | **30.41 tok/s/stream, 60.83 agg**, TTFT 2.52 s, 47 °C |
+| `524k_q8_np2_kvu` | same + `-kvu` (unified KV pool, `--n-parallel 2`) | **30.30 tok/s/stream, 60.60 agg**, TTFT **2.01 s**, 46 °C |
+| `786k_q8_np3` | `-c 786432 -kv q8_0 -np 3 -ub 512` (3 × 262k) | OOM: needs 1069 MiB compute pp buffer |
+| `262k_q8_dflash_ub{2048,1024,512}` | `-c 262144 -kv q8_0 --dflash ...` | OOM at every ubatch (965/988 MiB compute allocation fails; draft `ctx_other` KV + 1.78 GiB draft weights) |
+| `524k_q8_dflash_np2_ub512` | 2 × 262k + DFlash-2 | OOM |
+
+**Conclusion:** `q8_0` global KV plus `-np 2 -kvu` gives **two full 262k contexts with
+all weights on GPU** on one 16 GB V100 (no host KV offload needed), using ~14.6 GiB;
+three 262k windows and DFlash-2 at 262k do not fit. Adaptive ubatch in
+`src/muse/strata_muse.cpp` now selects `-ub 1024` for `--ctx >= 524288` so the
+2 × 262k configuration works without a manual `-ub` flag.
+
 
 ## 9. Raw artifacts
 
@@ -308,4 +330,6 @@ like 1CatRT's `TieredKvShared`; true active host paging would be the next engine
 `serve_base_s1.json`, `serve_dflash_s1.json`, `serve_base_s4.json`, `serve_dflash_s4.json`,
 `serve_np1.json`, `serve_dflash_n10.json`, `serve_dflash_n15.json`, `serve_ngram.json`,
 `serve_adaptive_16k.json`, `serve_adaptive_16k_dflash.json`, `serve_adaptive_262k_bf16.json`,
-`serve_adaptive_262k_q8.json`, `serve_final_*.json`, and the corresponding `.log` / `.sqlite` files in `bench/muse_glimmer/`.
+`serve_adaptive_262k_q8.json`, `serve_final_*.json`,
+`serve_262k_q8_ub4096.json`, `serve_524k_q8_np2.json`, `serve_524k_q8_np2_kvu.json`,
+`serve_524k_q8_np2_autoub.json`, and the corresponding `.log` / `.sqlite` files in `bench/muse_glimmer/`.

@@ -380,12 +380,14 @@ int main(int argc, char ** argv) {
     // Adaptive V100 ubatch: each ubatch pays one IQ->FP16 weight dequantization pass,
     // so larger ubatch raises prefill (+32% at 4096). Must leave room for 10 GiB GPU
     // weights, global KV (3.25 GiB at 262k bf16), and 1.78 GiB DFlash-2 draft.
+    // Multi-window quantized-KV configs (e.g. -c 524288 -np 2 -kvu = 2 x 262k q8_0)
+    // need -ub 1024; 3072 OOMs on the compute pp buffers at 15.86 GiB.
     const ggml_type g_kv = kv_type(o.kv);
     const ggml_type s_kv = o.kv_swa.empty() ? g_kv : kv_type(o.kv_swa);
     const bool qkv = ggml_is_quantized(g_kv) || ggml_is_quantized(s_kv);
     const bool draft = !o.dflash.empty();
     const int ubatch = o.n_ubatch > 0 ? o.n_ubatch
-                     : (!qkv && (o.ctx >= 131072 || draft)) ? 1024
+                     : ((!qkv && (o.ctx >= 131072 || draft)) || o.ctx >= 524288) ? 1024
                      : (draft ? 2048 : 3072);
     if (o.n_parallel > 0) {
         add2("-np", std::to_string(o.n_parallel));

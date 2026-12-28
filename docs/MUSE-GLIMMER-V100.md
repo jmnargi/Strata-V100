@@ -54,6 +54,24 @@ or via the Strata launcher:
 strata.exe --model K:\...\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf --ctx 262144 --kv bf16
 ```
 
+## Concurrent 262k windows (one V100 16 GB)
+
+q8_0 global KV halves the 262k KV footprint to 1.63 GiB and fits **two independent
+262,144-token slots** with all 10.01 GiB of weights on GPU (no host KV offload required):
+
+```bat
+strata-muse --model ...\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf ^
+  --ctx 524288 --kv q8_0 --n-parallel 2 --ngl 99 --port 8080
+```
+
+`--n-parallel` passes `-np 2 -kvu`, and adaptive ubatch picks `-ub 1024` at
+`--ctx >= 524288`. Measured with two concurrent 512-token prompts: **30.3 tok/s per
+stream, 60.6 tok/s aggregate**, TTFT 2.01 s, 46 °C. Three 262k windows
+(`--ctx 786432 -np 3`, 4.98 GiB global KV) OOM on the compute pp buffers
+(-1069 MiB request at `-ub 512`). DFlash-2 at 262k also OOMs even at `-ub 512`
+(draft `ctx_other` KV + 1.78 GiB draft weights); keep speculation at ≤16k context.
+
+
 Key flags:
 
 | Flag | Purpose |

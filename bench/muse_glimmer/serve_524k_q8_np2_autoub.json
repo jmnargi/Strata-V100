@@ -1,0 +1,18 @@
+{
+  "case": "524k_q8_np2_autoub",
+  "dflash": false,
+  "draft_n": 0,
+  "streams": 2,
+  "prompt_tokens": 512,
+  "max_tokens": 64,
+  "boot_s": 7.65,
+  "wall_s": 3.79,
+  "ttft_s": 1.66,
+  "decode_s": 2.115,
+  "in_tokens": 1030,
+  "out_tokens": 128,
+  "decode_tok_s_per_stream": 30.27,
+  "repeat_ttft_s": [],
+  "agg_decode_tok_s": 60.53,
+  "gpu_temp_c": 44
+}
