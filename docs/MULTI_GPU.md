@@ -214,7 +214,9 @@ same as measuring it off. `STRATA_PREFILL_HELP_MIN=N` gives the helper its own f
 setting `STRATA_PREFILL_HELP` turns the promotion off (the engine says so at start), so measure the two apart.
 
 Native packs on the MMQ prompt path only (not with the fused prompt kernels, `STRATA_PF_FUSED=1`, nor with
-`--peer-device`). With it on, `STRATA_PREFILL_HELP_FRAC=f` fixes the share. On this fork's two V100s the helper used to
+`--peer-device`). With it on, `STRATA_PREFILL_HELP_FRAC=f` fixes the share.
+
+On this fork's two V100s the helper used to
 take the engine down: on a native IQ3_S pack the WMMA path gives the stage no H buffer of its own, so the peer's `H` is
 the stage's `xn16` - `(D+pad)/2` floats a token against the `K*640` the peer writes there, 5,120 against 6,400 at
 K=10. That is a ~3 MB overrun of a 582-token read, and it ended in `an illegal memory access`; the engine exits inside
@@ -223,6 +225,20 @@ now checks that bound and refuses the prompt, with both numbers in the message.
 Giving the helper its own H of `cap_rows*640` floats is the fix that would let it run. The earlier "no meaningful
 prefill gain" note was read on a window `STRATA_PREFILL_STREAM_MIN=6144` had already emptied, which is a different
 result from measuring the helper off.
+
+**NVLink / P2P options (opt-in).** On a pair with direct peer access (NVLink or a real P2P bridge),
+`STRATA_PREFILL_HELP_P2P=1` sends the helped chunk's activations to the helper card and its rows back with
+peer copies instead of mapped host memory, leaving both PCIe links to the streamed experts. The pair must
+pass a bidirectional data-copy probe (`core::enable_p2p_pair`, synchronous and race-free; a host bridge that
+claims P2P but copies nothing is rejected); if it fails, the helper stays off with one reason line rather
+than falling back to the host route. `STRATA_PREFILL_HELP_FIRST=1` and `STRATA_PREFILL_HELP_LAST=1` extend
+help to the first and last chunks of a multi-chunk prompt (the next stage helps the first chunk before its
+first hand-off; the first stage helps the last stage's final chunk while it drains). `STRATA_SPLIT_P2P=1`
+copies each layer-split hand-off's residual rows directly from one stage's GPU into the next stage's prompt
+buffer instead of bouncing through the pinned host buffers; it probes each stage pair once and falls back
+to the host route if the probe or a copy fails. These switches are off by default and require validation on
+NVLink hardware; single-GPU and non-P2P runs use the existing paths unchanged. Upstream references:
+#6001 (first/last and peer prompt help), #7203/#7843 (P2P probe race/timing).
 
 The engine flags behind it: `--layer-split K1[,K2..]|auto` and `--split-device D1[,D2..]` (the later stages'
 devices; default the next visible ones). `--layer-split K --split-device 0` runs both stages on one card sharing
