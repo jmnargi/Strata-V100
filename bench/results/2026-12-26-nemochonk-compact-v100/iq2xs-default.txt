@@ -1,0 +1,5 @@
+[ncx] host link 2.8 GB/s (pinned H2D): CPU experts on (off at >= 18 GB/s)
+[ncx] experts: POOL 6255 exact-size hot slots + 128 scratch x 2.16 MiB (10.96 GiB VRAM), pinned RAM 25.25 GiB, pageable RAM 0.00 GiB, seeded 6255 hot experts in 15.8s
+[ncx] READY: trunk 2.72 GiB + experts 10.96 GiB (pool) + state 0.42 GiB; GPU used 15.79 GiB of 15.86 GiB (plan 15.80 GiB, delta -12 MiB); load 18.5s
+[bench] prefill 1024 tokens: 3.54s = 289.3 tok/s
+[bench] decode 64 tokens: 1.44s = 44.55 tok/s (expert hit rate 0.818, fetched 1.97 GiB, SSD reads 0)

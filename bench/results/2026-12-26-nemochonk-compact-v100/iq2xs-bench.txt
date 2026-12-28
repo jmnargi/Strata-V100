@@ -1,0 +1,5 @@
+[ncx] experts: POOL 6255 exact-size hot slots + 128 scratch x 2.16 MiB (10.96 GiB VRAM), pinned RAM 25.25 GiB, pageable RAM 0.00 GiB, seeded 6255 hot experts in 17.4s
+[ncx] READY: trunk 2.72 GiB + experts 10.96 GiB (pool) + state 0.42 GiB; GPU used 15.79 GiB of 15.86 GiB (plan 15.80 GiB, delta -14 MiB); load 20.1s
+[bench] prefill 8192 tokens: 12.74s = 643.1 tok/s
+[bench] prefill 65280 tokens: 83.85s = 778.5 tok/s
+[bench] decode 32 tokens: 0.98s = 32.56 tok/s (expert hit rate 0.879, fetched 1.93 GiB, SSD reads 0)
