@@ -322,6 +322,30 @@ three 262k windows and DFlash-2 at 262k do not fit. Adaptive ubatch in
 `src/muse/strata_muse.cpp` now selects `-ub 1024` for `--ctx >= 524288` so the
 2 × 262k configuration works without a manual `-ub` flag.
 
+## 8c. Fused IQ3_S kernel & prefill chunk ceiling (cooled, 2-min pauses)
+
+Decode already dispatches to the **fused** `mul_mat_vec_q<GGML_TYPE_IQ3_S>` MMVQ
+kernel on Volta (`ggml_cuda_should_fuse_mul_mat_vec_q`, no separate dequant pass),
+with the fork's 2-row-per-block patch. Testing 2 / 4 / 8 rows per CUDA block on
+the same patched `3cf0325` tree (`--ctx 8192 --kv bf16 --bench-pp 1024 --bench-tg 128`):
+
+| rows/block | Decode tok/s | Prefill tok/s | Greedy token hash |
+| ---: | ---: | ---: | --- |
+| 2 (current) | 34.18 / 34.29 (recheck) | 939.19 / 941.31 | `14650fb0739d0383` |
+| 4 | 34.26 | 944.84 | `14650fb0739d0383` |
+| 8 | 34.28 | 945.97 | `14650fb0739d0383` |
+
+All within ±0.3% — the fused IQ3_S dot (`vec_dot_iq3_s_q8_1`, 8 read-only-cache
+grid lookups + 8 `__dp4a` per 32 weights) is already the limiting factor, so the
+2-row default stands.
+
+Prefill chunk sweep at 16k (`--ctx 16640 --kv bf16 --bench-pp 16384 --bench-tg 32`):
+`-ub 4096` = **1260.14 tok/s**; `-ub 6144` OOMs in CUDA allocation; `-ub 8192`
+needs a 6.84 GiB compute pp buffer and fails to create context. 4096 is the
+VRAM ceiling on 16 GB, and matches ~62% of the V100's FP16 tensor-core peak
+for 30B params × 16k tokens.
+
+
 
 ## 9. Raw artifacts
 
