@@ -1,0 +1,29 @@
+{
+ "exe": "C:/Users/Jonathan/Desktop/Strata-V100-muse/build-glimmer/strata-glimmer.exe",
+ "args": [
+  "--model",
+  "K:/AIModels/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+  "--draft",
+  "K:/AIModels/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+  "--draft-k",
+  "4",
+  "--capacity",
+  "262144",
+  "--kv",
+  "q8_0",
+  "--serve"
+ ],
+ "cwd": "C:/Users/Jonathan/Desktop/Strata-V100-muse",
+ "tokenizer": "K:/AIModels/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/tokenizer",
+ "model_name": "local",
+ "allow_no_api_key": true,
+ "host": "0.0.0.0",
+ "port": 8095,
+ "parallel": 1,
+ "gpu": [0],
+ "env": {
+  "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+  "CUDA_VISIBLE_DEVICES": "0"
+ },
+ "log": "C:/Users/Jonathan/Desktop/Strata-V100/muse-glimmer-tailscale-engine.log"
+}

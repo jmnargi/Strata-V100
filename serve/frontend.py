@@ -64,6 +64,7 @@ class ChatTemplate:
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         self.inkling = "<|content_model_end_sampling|>" in self.source
+        self.glimmer = "<|eom|>" in self.source and "to=self" in self.source
         self.hy4 = bool(re.search(r"set HYTK\s*=", self.source) and "reasoning_mode_token" in self.source)
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
@@ -1565,3 +1566,75 @@ class InklingOutputParser(OutputParser):
             body, self.buf = self.buf, ""
             return [Event("content", body)] if body else []
         return []
+
+
+class GlimmerOutputParser(OutputParser):
+    """Read Muse-Glimmer's channel spelling: ` to=self<|message|>reasoning<|eom|> to=user<|message|>answer<|eot|>`.
+
+    The generation prompt ends at `<|start|>assistant`, so the reply opens with its own channel header.
+    `to=self` is the reasoning channel; `to=user`, `to=commentary` (or any other recipient) is the answer.
+    `<|eom|>` ends a channel and the next header follows; `<|eot|>` ends the turn.
+    """
+
+    _MSG = "<|message|>"
+    _EOM = "<|eom|>"
+    _EOT = "<|eot|>"
+
+    def __init__(self, *, tools: list[dict] | None = None):
+        super().__init__(thinking=True, tools=tools)
+        self.channel = "header"             # header | reasoning | content | done
+        self.buf = ""
+
+    def _event(self, text: str) -> list[Event]:
+        if not text:
+            return []
+        return [Event("reasoning" if self.channel == "reasoning" else "content", text)]
+
+    def feed(self, delta: str) -> list[Event]:
+        if self.channel == "done" or not delta:
+            return []
+        self.buf += delta
+        events: list[Event] = []
+        while self.buf:
+            if self.channel == "header":
+                end = self.buf.find(self._MSG)
+                if end < 0:
+                    if len(self.buf) > 256:   # not a channel header: answer text, do not hold it for ever
+                        self.channel = self.state = "content"
+                        continue
+                    break
+                head = self.buf[:end]
+                self.buf = self.buf[end + len(self._MSG):]
+                self.channel = "reasoning" if "to=self" in head else "content"
+                self.state = "reasoning" if self.channel == "reasoning" else "content"
+                continue
+            found = [(i, m) for m in (self._EOM, self._EOT) if (i := self.buf.find(m)) >= 0]
+            if found:
+                i, m = min(found)
+                events += self._event(self.buf[:i])
+                self.buf = self.buf[i + len(m):]
+                self.channel = "header" if m == self._EOM else "done"
+                if self.channel == "done":
+                    self.buf = ""
+                    break
+                continue
+            hold = 0
+            for m in (self._EOM, self._EOT):
+                for k in range(min(len(self.buf), len(m) - 1), hold, -1):
+                    if self.buf.endswith(m[:k]):
+                        hold = k
+                        break
+            if hold:
+                events += self._event(self.buf[:-hold])
+                self.buf = self.buf[-hold:]
+            else:
+                events += self._event(self.buf)
+                self.buf = ""
+            break
+        return events
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        events = self._event(self.buf) if self.channel in ("reasoning", "content") else []
+        self.buf = ""
+        self.channel = "done"
+        return events

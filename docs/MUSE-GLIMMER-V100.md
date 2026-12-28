@@ -108,6 +108,37 @@ Key flags:
 5. **SM70 FA quant build**: `GGML_CUDA_FA_QUANTS=f16-f16;bf16-bf16;q8_0-q8_0;q4_1-q4_1`
    enables Flash Attention with quantized K/V on Volta (which has no native FP8/BF16 MMA).
 
+## Native Strata-V100 glimmer engine (`strata-glimmer`)
+
+Upstream Strata's native `engine/src/glimmer` C++/CUDA engine (including the SM70 Volta paths
+`glimmer_attn70.cuh`, `glimmer_prefill70.cuh`, `glimmer_v70.cu`, `glimmer_tiles70.cu`) is
+ported to `src/glimmer/` with `include/strata/quant/strata-quant-common.h` and
+`third_party/stb/stb_image.h`. It reads the IQ3_S GGUF directly (no llama.cpp) and builds
+standalone for `sm_70`:
+
+```bat
+call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+set PATH=C:\Users\Jonathan\Desktop;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6\bin;%PATH%
+cmake -S src/glimmer -B build-glimmer -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70
+ninja -C build-glimmer strata-glimmer -j 8
+```
+
+`strata-glimmer --info <gguf>` reads the 52-layer / 6656-hidden / 2-KV-head model natively.
+Serving uses Strata's own server (`serve/server.py --engine strata`) and Strata web UI:
+
+- `muse-glimmer-v100-tailscale.json` + `serve-muse-glimmer-tailscale.bat`
+- Native engine args: `--model <IQ3_S.gguf> --draft <dflash-Q4_K.gguf> --draft-k 4 --capacity 262144 --kv q8_0 --serve`
+- Measured on the V100: 262k context + DFlash-2 K=4 **14.27 GiB VRAM** (q8_0 global KV,
+  fp16 SWA ring), model name `local`, no API key, Strata web UI at `/` (`<title>Strata</title>`),
+  **73.07 tok/s** single-stream decode over Tailscale (`/v1/chat/completions`), 0.74 s TTFT
+  for a short prompt, 5.79 s for a 4k-token prompt.
+- `serve/frontend.py` / `serve/server.py` gained `GlimmerOutputParser` for the model's channel
+  spelling (` to=self<|message|>reasoning<|eom|> to=user<|message|>answer<|eot|>`), so
+  responses split cleanly into `reasoning_content` / `content` (`17*23` → `content: "391"`).
+- Tokenizer: `strata-glimmer --export-tokenizer <gguf> <dir>` produces `vocab.json`,
+  `merges.txt`, `token_type.json`, `chat_template.jinja` for `serve/server.py`.
+
 ## Benchmark results
 
 See [`bench/muse_glimmer/REPORT.md`](../bench/muse_glimmer/REPORT.md) for the exhaustive
