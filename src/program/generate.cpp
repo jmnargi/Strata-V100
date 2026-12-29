@@ -66,6 +66,7 @@
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_tq.hpp"
+#include "strata/kernels/kv_bc5_tmu.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
@@ -184,6 +185,7 @@ struct BatchSessionDeleter {
                 if (q.host_step != nullptr) cudaFreeHost(q.host_step);
                 if (q.host_pos != nullptr) cudaFreeHost(q.host_pos);
                 if (q.host_base != nullptr) cudaFreeHost(q.host_base);   // the pinned KV copy's OWN pointer
+                strata::kernels::kv_bc5_tmu_destroy(q.bc5);              // no-op unless BC5_TMU textures were created
             }
             delete[] st->qsa_states;
         }
@@ -1470,6 +1472,9 @@ void usage() {
                  "                       norm per head; 3/4/6/8-bit; mode 0 only (no --kv-resident). With --mtp\n"
                  "                       the draft layer's ring is INT8 (a TurboQuant one has no host copy to\n"
                  "                       snapshot or refill), so that layer does not carry the tq cost\n"
+                 "  --kv bc5_tmu         hardware texture-unit BC5_SNORM K/V: 128-value rotated blocks in persistent\n"
+                 "                       cudaArrays (4.125 b/e, 3.88x smaller than FP16), sampled with tex2D in\n"
+                 "                       attention; GPU only, mode 0 only (no --kv-resident/--kv-grow), draft INT8\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -3740,6 +3745,11 @@ int main(int argc, char** argv) {
                              "need --conversation-cache-disk and --conversation-cache-disk-gib\n");
         return 2;
     }
+    if (o.kv == "bc5_tmu" && (o.conversation_cache_mib > 0 || !o.conversation_cache_disk.empty())) {
+        std::fprintf(stderr, "strata serve: the conversation RAM/disk cache is not supported with --kv bc5_tmu "
+                             "(hardware texture KV pools); run without --conversation-cache-mib/--conversation-cache-disk\n");
+        return 2;
+    }
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
     // the next visible ones); "auto" places the K from each GPU's free VRAM once the weights are in (below).  KV
     // streaming and images (the server's GPU encoder) run across a split, also with parking and --batch.  Across
@@ -3962,15 +3972,20 @@ int main(int argc, char** argv) {
     else if (o.kv == "tq4") tq_bits = 4;
     else if (o.kv == "tq6") tq_bits = 6;
     else if (o.kv == "tq8") tq_bits = 8;
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && tq_bits == 0) {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0, k8v4, tq3, tq4, tq6 or tq8\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "bc5_tmu" && tq_bits == 0) {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0, k8v4, bc5_tmu, tq3, tq4, tq6 or tq8\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
     strata::core::qsa_set_kv_tq(tq_bits);
+    strata::core::qsa_set_kv_bc5_tmu(o.kv == "bc5_tmu");
     if (tq_bits > 0 && o.kv_resident > 0) {
         std::fprintf(stderr, "strata generate: --kv-resident is not supported with --kv tq3|tq4|tq6|tq8\n");
+        return 2;
+    }
+    if (o.kv == "bc5_tmu" && o.kv_resident > 0) {
+        std::fprintf(stderr, "strata generate: --kv-resident is not supported with --kv bc5_tmu (texture pools are resident)\n");
         return 2;
     }
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
@@ -6046,13 +6061,13 @@ int main(int argc, char** argv) {
                     if (!strata::core::vmm_available()) vmm_all = false;
                 }
             }
-            const bool on = asked && vmm_all && o.kv_resident <= 0 &&
+            const bool on = asked && vmm_all && o.kv_resident <= 0 && o.kv != "bc5_tmu" &&
                             !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
             if (asked && !on)
-                std::fprintf(stderr, "strata generate: --kv-grow is off (a profile, the whole K/V in VRAM, every expert "
-                                     "in RAM, no --batch, --vram-elastic or --peer-device, and VMM on every GPU)\n");
+                std::fprintf(stderr, "strata generate: --kv-grow is off (--kv bc5_tmu, a profile, the whole K/V in VRAM, "
+                                     "every expert in RAM, no --batch, --vram-elastic or --peer-device, and VMM on every GPU)\n");
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
@@ -18448,7 +18463,11 @@ int main(int argc, char** argv) {
                 auto kv_arrays = [&](const strata::core::QsaState& st) {
                     const bool h = st.kv_mode != 0;
                     std::vector<std::pair<const void*, int64_t>> a;
-                    if (st.kv_tq) {
+                    if (st.kv_bc5_tmu) {
+                        // The BC5_SNORM texture pools are not a linear buffer; keep the hash deterministic by not
+                        // reading unavailable linear pointers (debug-only fingerprint).
+                        a = {};
+                    } else if (st.kv_tq) {
                         // TurboQuant is resident-only with no host copy (layer.cpp), so the VRAM arrays are the
                         // authoritative ones at every mode.  Per-head bytes, like the other quantized arms.
                         const int64_t tqb = (int64_t) strata::kernels::kv_tq_bytes_per_head(st.kv_tq_bits, (int) qs.head_dim);

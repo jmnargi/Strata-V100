@@ -32,6 +32,13 @@ struct QsaAttnPools {
     const uint8_t* k_tq = nullptr;      ///< TurboQuant block [page][kv_head][page_size][2 + head_dim*bits/8]
     const uint8_t* v_tq = nullptr;
     int tq_bits = 0;
+    /// `--kv bc5_tmu` (kv_bc5_tmu.hpp): hardware TMU BC5_SNORM textures (resident only, mode 0).
+    uint64_t k_bc5_tex = 0;             ///< cudaTextureObject_t
+    uint64_t v_bc5_tex = 0;
+    const uint16_t* k_bc5_scale = nullptr;   ///< FP16 max-abs per 128-value block
+    const uint16_t* v_bc5_scale = nullptr;
+    uint32_t bc5_width_shift = 0;       ///< texture base width in uint4 elements is 1 << shift
+    uint32_t bc5_width_mask = 0;
     const int32_t* page_table = nullptr;
 };
 

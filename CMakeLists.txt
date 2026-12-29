@@ -437,6 +437,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/kv_tq.cu
+                          src/kernels/cuda/kv_bc5_tmu.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
@@ -1499,6 +1500,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME kv_tq_parity COMMAND kv_tq_parity)
   # main() exits 77 when there is no device: ctest must report a skip, not a failure (the tree's GPU-test rule)
   set_tests_properties(kv_tq_parity PROPERTIES SKIP_RETURN_CODE 77)
+  # Hardware TMU BC5_SNORM KV (--kv bc5_tmu): the V100 hardware palette/encoder, paged append/gather roundtrip,
+  # and decode/prompt attention readers against FP16 pools of the same hardware-decoded values (GPU, synthetic).
+  add_executable(kv_bc5_tmu_parity src/kernels/kv_bc5_tmu_parity.cpp)
+  target_include_directories(kv_bc5_tmu_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(kv_bc5_tmu_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME kv_bc5_tmu_parity COMMAND kv_bc5_tmu_parity)
+  set_tests_properties(kv_bc5_tmu_parity PROPERTIES SKIP_RETURN_CODE 77)
   # the verify window's one-launch forms (hyper-connection write, PLE post-ops with the commit's
   # history snapshots) vs the per-token launches they replace, bitwise (GPU, synthetic, no model)
   add_executable(verify_batch_parity src/kernels/verify_batch_parity.cpp)

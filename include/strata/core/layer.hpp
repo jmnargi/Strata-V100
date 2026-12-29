@@ -37,6 +37,7 @@
 
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/kv_bc5_tmu.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 
@@ -224,6 +225,13 @@ struct QsaState {
     int kv_tq_bits = 0;
     uint8_t* k_tq = nullptr;
     uint8_t* v_tq = nullptr;
+    /// Hardware TMU BC5_SNORM KV (`--kv bc5_tmu`, kv_bc5_tmu.hpp): resident only (mode 0), rotated with FWHT-256.
+    /// `bc5.k_scale`/`v_scale` are carved from the state arena; the texture arrays/surfaces/views are device
+    /// allocations owned by `bc5` and released with kv_bc5_tmu_destroy().
+    bool kv_bc5_tmu = false;
+    strata::kernels::Bc5TmuPools bc5;
+    uint16_t* k_bc5_scale = nullptr;   ///< [n_blocks] FP16 max-abs per 128-value block (state arena)
+    uint16_t* v_bc5_scale = nullptr;
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
@@ -333,16 +341,21 @@ bool qsa_kv_q4();
 /// TurboQuant KV (`--kv tq3|tq4|tq6|tq8`): 256-value rotated blocks, Lloyd-Max codebook + an FP16 norm.
 void qsa_set_kv_tq(int bits);
 int qsa_kv_tq_bits();
+/// Hardware TMU BC5_SNORM KV (`--kv bc5_tmu`): 128-value rotated blocks in persistent BC5_SNORM textures,
+/// 4.125 b/e; resident only (mode 0), FWHT-256 rotated, decoded by the SM texture units.
+void qsa_set_kv_bc5_tmu(bool enabled);
+bool qsa_kv_bc5_tmu();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid /
-/// kKvTq).  TurboQuant gets its OWN value: it has no host copy (mode 0 only, --kv-resident is refused), so a
+/// kKvTq / kKvBc5Tmu).  TurboQuant gets its OWN value: it has no host copy (mode 0 only, --kv-resident is refused), so a
 /// block mover must move nothing for it - reporting kKvQ4 made every mover read k_q4/v_q4, which a
-/// TurboQuant state never sets.
+/// TurboQuant state never sets.  BC5_TMU is the same case (resident only, texture-backed, no host copy).
 inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     if (st.kv_tq) return strata::kernels::kKvTq;
+    if (st.kv_bc5_tmu) return strata::kernels::kKvBc5Tmu;
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,

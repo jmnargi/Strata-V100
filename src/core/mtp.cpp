@@ -358,10 +358,15 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     const bool kv_hybrid_was = qsa_kv_hybrid();
     const bool kv_int8_was = qsa_kv_int8();
     const int kv_tq_was = qsa_kv_tq_bits();
+    const bool kv_bc5_was = qsa_kv_bc5_tmu();
     qsa_set_kv_hybrid(false);
     if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
     if (kv_tq_was > 0) {                        // the drafter under --kv tq*: plain INT8
         qsa_set_kv_tq(0);
+        qsa_set_kv_int8(true);
+    }
+    if (kv_bc5_was) {                           // the drafter under --kv bc5_tmu: plain INT8 ring
+        qsa_set_kv_bc5_tmu(false);
         qsa_set_kv_int8(true);
     }
     uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
@@ -380,6 +385,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     qsa_set_kv_int8(kv_int8_was);
     qsa_set_kv_hybrid(kv_hybrid_was);
     qsa_set_kv_tq(kv_tq_was);
+    qsa_set_kv_bc5_tmu(kv_bc5_was);
     qsa_state_zero(st_, g, nullptr);
     cudaDeviceSynchronize();
     vram_ += sb;
