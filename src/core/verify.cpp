@@ -39,6 +39,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_tq.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_bc5_tmu.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
@@ -1719,6 +1720,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         } else if (st.kv_tq)
                             kv_append_tq_step(st.kv_tq_bits, st.k_tq, st.v_tq, st.page_table, step_t,
                                               kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, nullptr);
+                        else if (st.kv_bc5_tmu)
+                            kv_bc5_tmu_append_step(st.bc5, st.page_table, step_t, kcur_ + t * NKV * HD,
+                                                   vcur_ + t * NKV * HD, s, cs);
                         else if (st.kv_q4)
                             kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
                                               vcur_ + t * NKV * HD, s, cs, &st.host);
@@ -1745,6 +1749,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            mirror ? &hv : nullptr);
                     } else if (st.kv_tq)
                         kv_append_tq_batch(st.kv_tq_bits, st.k_tq, st.v_tq, st.page_table, steps, kcb, vcb, n, s, cs, nullptr);
+                    else if (st.kv_bc5_tmu)
+                        kv_bc5_tmu_append_batch(st.bc5, st.page_table, steps, kcb, vcb, n, s, cs);
                     else if (st.kv_q4)
                         kv_append_q4_batch(st.k_q4, st.v_q4, st.page_table, steps, kcb, vcb, n, s, cs, &st.host);
                     else if (st.kv_int8)

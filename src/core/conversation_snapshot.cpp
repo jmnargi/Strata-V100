@@ -37,6 +37,12 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     // just its last n_slots blocks, and there is no host journal of the cells the ring has overwritten.  The engine
     // never builds one - the MTP drafter is created as INT8 under --kv tq* (mtp.cpp) - so this arm guards a shape
     // that a future caller could still ask for, and refuses it instead of reading a null pool.
+    if (st.kv_bc5_tmu) {
+        // Hardware TMU textures have not been wired into the conversation snapshot/disk image yet; refuse clearly
+        // rather than treating the null linear pools as another format.
+        error = "conversation snapshot: bc5_tmu texture K/V is not supported by the snapshot/draft-ring movers";
+        return false;
+    }
     if (st.kv_tq && st.kv_mode != 0) {
         error = "conversation snapshot: TurboQuant K/V can only be captured resident (mode 0)";
         return false;

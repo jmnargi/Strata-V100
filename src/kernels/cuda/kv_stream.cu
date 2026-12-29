@@ -2,6 +2,7 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_bc5_tmu.hpp"
 
 #include <cuda_runtime.h>
 
@@ -55,6 +56,9 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
     } else if (fmt == kKvTq) {
         // TurboQuant (kv_tq.hpp) keeps no host copy in this cut: moving nothing is the only correct answer, and
         // falling into the fp16 arm below would read k_pool/v_pool, which such a state never sets.
+        r.n = 0;
+    } else if (fmt == kKvBc5Tmu) {
+        // Hardware TMU BC5_TMU is resident-only (texture-backed, no host copy): nothing for the block movers.
         r.n = 0;
     } else {
         const int bytes = rows * (int) s.head_dim * 2;
@@ -206,6 +210,7 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
         return rows * (uint64_t) s.head_dim + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 +
                rows * kv_q4_bytes_per_head((int) s.head_dim);
     if (fmt == kKvQ4) return rows * kv_q4_bytes_per_head((int) s.head_dim) * 2;
+    if (fmt == kKvBc5Tmu) return rows * kv_bc5_tmu_bytes_per_head((int) s.head_dim) * 2;
     return fmt == kKvInt8 ? rows * (uint64_t) s.head_dim * 2 + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 * 2
                 : rows * (uint64_t) s.head_dim * 2 * 2;
 }

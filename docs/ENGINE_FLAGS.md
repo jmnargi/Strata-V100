@@ -80,13 +80,16 @@ The engine keeps the key-value (KV) state of each attention layer in VRAM by def
 
 | Flag | Value | Default | Description |
 |---|---|---|---|
-| `--kv` | `fp16\|int8\|q4_0\|k8v4\|tq3\|tq4\|tq6\|tq8` | `fp16` | KV storage; int8 halves the VRAM, q4_0 halves it again, tqN uses rotated codebooks; all but fp16 change the answers |
+| `--kv` | `fp16\|int8\|q4_0\|k8v4\|bc5_tmu\|tq3\|tq4\|tq6\|tq8` | `fp16` | KV storage; int8 halves the VRAM, q4_0 halves it again, bc5_tmu stores rotated 128-value blocks in hardware `BC5_SNORM` textures (4.125 b/e, CUDA SM texture units decode them in `tex2D`), tqN uses rotated codebooks; all but fp16 change the answers |
 | `--kv-resident` | `N` | `0` (all in VRAM) | keep N cells of each full-attention (QSA) layer in VRAM; the rest streams from pinned RAM |
 | `--kv-grow` | no value | off | the K/V takes VRAM only for the cells requests reach; needs `--expert-profile` |
 | `--no-kv-grow` | no value | off | turn the elastic K/V off; the same as the default |
 
 `--kv-resident` takes a minimum of 20480 cells. `--kv tq3|tq4|tq6|tq8` cannot be combined
-with `--kv-resident` (exit `2`). `--kv-grow` also reads `STRATA_KV_GROW=1`.
+with `--kv-resident` (exit `2`). `--kv bc5_tmu` also requires resident VRAM (no `--kv-resident`; `--kv-grow`
+stays off with a message) and a CUDA device whose `head_dim` is a multiple of 128 (the core QSA engines'
+256). Its hardware texture pools are not yet accepted by the optional conversation cache/disk snapshot store
+(off by default); see [BC5_TMU_V100.md](BC5_TMU_V100.md). `--kv-grow` also reads `STRATA_KV_GROW=1`.
 
 NOTE: `--kv-grow` turns itself off with a message unless four conditions hold. The profile is
 set, `--kv-resident` is `0`, the expert cache is on, and virtual memory management (VMM) is

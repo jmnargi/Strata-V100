@@ -6,7 +6,11 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_tq.hpp"
+#include "strata/kernels/kv_bc5_tmu.hpp"
 #include "kv_tq_codebook.inc"
+#if !defined(__HIPCC__)
+#include "kv_bc5_tmu_dev.cuh"
+#endif
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
@@ -361,6 +365,176 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* _
     attn_chunk_body<KV_MODE, false, false, false>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
                                                   part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
+
+#if !defined(__HIPCC__)
+// Hardware TMU BC5_SNORM KV attention (--kv bc5_tmu, kv_bc5_tmu.hpp).  One launch per chunk (64 cells) and KV
+// head.  Scores sample K through tex2D<float2>: each lane owns a permutation of 8 dimensions
+// (2 BC5 blocks x {R,G} x 2 sub-blocks), 4 TMU reads per cell per lane; the shared-memory query tile is loaded
+// in the same permutation.  Values use the natural dimension order: thread t owns dimension t; lanes 0..15 of
+// each warp sample one 4x4 BC5 block's R/G texel pair and the other half-warp receives G by shuffle, so 128
+// TMU reads decode all 256 V dimensions.  Output is left in the rotated domain; the caller applies FWHT-256
+// back (the same contract as q4_0/TurboQuant).
+static_assert(HD == 256, "the bc5_tmu attention kernel expects head_dim 256 (2x128 blocks)");
+constexpr int BC5_ATTN_NB = HD / QK_BC5_TMU;
+
+__device__ __forceinline__ void attn_chunk_bc5_body(
+        const float* __restrict__ q, QsaAttnPools p,
+        const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+        int n_kv_heads, int page_size, float scale,
+        float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+        int n_chunks, int cap, long long scratch_stride) {
+    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+    ids += (size_t) blockIdx.z * (size_t) cap;
+    step += (size_t) blockIdx.z * kStepCount;
+    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
+    __shared__ __align__(16) float sq[G][HD];   // permuted to the TMU lane order
+    __shared__ float sp[G][CHUNK];
+    __shared__ long long srow[CHUNK];
+
+    const int n_ids = __ldg(step + kStepWidth);
+    const int chunk = blockIdx.x, kvh = blockIdx.y;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int c0 = chunk * CHUNK;
+    const int n_here = min(CHUNK, n_ids - c0);
+    const int slot = kvh * n_chunks + chunk;
+    if (n_here <= 0) {
+        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+        return;
+    }
+
+    // Query tile in the K sampling permutation: slot = lane*8 + k, k = blk*4 + j;
+    // natural dimension = blk*128 + (lane>>4)*64 + {0,16,32,48}[j] + (lane&15).
+    for (int i = t; i < G * HD; i += THREADS) {
+        const int h = i / HD;
+        const int sl = i % HD;
+        const int qlane = sl >> 3;
+        const int k = sl & 7;
+        const int blk = k >> 2;
+        const int j = k & 3;
+        const int off = j == 0 ? 0 : (j == 1 ? 16 : (j == 2 ? 32 : 48));
+        const int d = blk * QK_BC5_TMU + (qlane >> 4) * 64 + off + (qlane & 15);
+        sq[h][sl] = q[(size_t) (kvh * G + h) * HD + d];
+    }
+    if (t < CHUNK) {
+        long long r = -1;
+        if (t < n_here) {
+            const int cell = ids[c0 + t];
+            const long long page = (long long) p.page_table[cell / page_size];
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        }
+        srow[t] = r;
+    }
+    __syncthreads();
+
+    const cudaTextureObject_t ktex = (cudaTextureObject_t) p.k_bc5_tex;
+    const cudaTextureObject_t vtex = (cudaTextureObject_t) p.v_bc5_tex;
+    const int b_half = lane >> 4;
+    const int ti = lane & 15;
+    const int tx = ti & 3, ty = ti >> 2;
+
+    // Scores: each warp scans cells warp, warp+8, ...; each lane has 8 permuted K values (4 tex2D samples).
+    for (int c = warp; c < CHUNK; c += WARPS) {
+        if (c >= n_here || srow[c] < 0) {
+            if (lane < G) sp[lane][c] = -FLT_MAX;
+            continue;
+        }
+        const long long row = srow[c];
+        float k8[BC5_ATTN_NB * 4];
+#pragma unroll
+        for (int blk = 0; blk < BC5_ATTN_NB; ++blk) {
+            const int64_t block_idx = row * BC5_ATTN_NB + blk;
+            const float sc = __half2float(__ushort_as_half(p.k_bc5_scale[block_idx]));
+            const int64_t u4 = block_idx * BC5_TMU_SUBBLOCKS + b_half * 2;
+            const float2 t0 = bc5_tmu_sample(ktex, u4, p.bc5_width_shift, p.bc5_width_mask, tx, ty);
+            const float2 t1 = bc5_tmu_sample(ktex, u4 + 1, p.bc5_width_shift, p.bc5_width_mask, tx, ty);
+            k8[blk * 4 + 0] = t0.x * sc;
+            k8[blk * 4 + 1] = t0.y * sc;
+            k8[blk * 4 + 2] = t1.x * sc;
+            k8[blk * 4 + 3] = t1.y * sc;
+        }
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+            const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+            float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                      k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+            s = warp_sum(s);
+            if (lane == 0) sp[h][c] = s * scale;
+        }
+    }
+    __syncthreads();
+
+    // Per-head chunk max and exp-sum (same layout and arithmetic as attn_chunk_body).
+    for (int h = warp; h < G; h += WARPS) {
+        const float a = sp[h][lane], b = sp[h][lane + 32];
+        const float m = warp_max(fmaxf(a, b));
+        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
+        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
+        sp[h][lane] = ea;
+        sp[h][lane + 32] = eb;
+        const float l = warp_sum(ea + eb);
+        if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
+    }
+    __syncthreads();
+
+    // Values: thread t owns natural rotated dimension t.  Warp w = block*4 + sub-block; lanes 0..15 sample
+    // texel ti's R/G pair, lanes 16..31 take G from lane-16 by shuffle (128 TMU reads decode 256 values).
+    const int vblk = t >> 7;
+    const int vsub = (t >> 5) & 3;
+    const int vlane = t & 31;
+    const int vti = vlane & 15;
+    const int vtx = vti & 3, vty = vti >> 2;
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    for (int c = 0; c < n_here; ++c) {
+        if (srow[c] < 0) continue;
+        const long long row = srow[c];
+        const int64_t block_idx = row * BC5_ATTN_NB + vblk;
+        const int64_t u4 = block_idx * BC5_TMU_SUBBLOCKS + vsub;
+        float2 v2 = make_float2(0.0f, 0.0f);
+        if (vlane < 16) v2 = bc5_tmu_sample(vtex, u4, p.bc5_width_shift, p.bc5_width_mask, vtx, vty);
+        // Every lane executes the shuffle (mask 0xffffffff); lanes 0..15 carry the G channel for lanes 16..31.
+        const float gy = __shfl_sync(0xffffffffu, v2.y, vlane & 15);
+        const float raw = (vlane < 16) ? v2.x : gy;
+        const float sc = __half2float(__ushort_as_half(p.v_bc5_scale[block_idx]));
+        const float v = raw * sc;
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
+    }
+#pragma unroll
+    for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
+}
+
+__global__ void __launch_bounds__(THREADS) attn_chunk_bc5_kernel(
+        const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+        const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+        float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+        int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    attn_chunk_bc5_body(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
+                        scratch_stride);
+}
+
+__global__ void __launch_bounds__(THREADS) attn_chunk_bc5_slots_kernel(
+        const float* __restrict__ q, QsaAttnSlotPools ps, const int32_t* __restrict__ ids,
+        const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+        float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+        int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_bc5_body(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                        n_chunks, cap, scratch_stride);
+}
+
+__global__ void __launch_bounds__(THREADS) attn_chunk_bc5_rows_kernel(
+        const float* __restrict__ q, QsaAttnPoolsRows rows, const int32_t* __restrict__ ids,
+        const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+        float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+        int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_bc5_body(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                        n_chunks, cap, scratch_stride);
+}
+#endif  // !__HIPCC__
 
 #if !defined(__HIPCC__)
 // Turing (INT8 pools): attn_chunk_kernel<1> bit for bit, rearranged for the SM's shared-memory pipe, which the
@@ -970,10 +1144,11 @@ bool lane_cell_attn() {
     return on;
 }
 
-// 0 fp16, 1 int8, 2 q4_0, 3 int8 K with q4_0 V, 4 TurboQuant (kv_tq.hpp).  EVERY kernel-selection switch below
-// must handle 4: falling through to the fp16 arm reads k_pool/v_pool, which a TurboQuant state never sets.
+// 0 fp16, 1 int8, 2 q4_0, 3 int8 K with q4_0 V, 4 TurboQuant (kv_tq.hpp), 5 hardware TMU BC5_SNORM
+// (kv_bc5_tmu.hpp).  EVERY kernel-selection switch below must handle 5 too: falling through to the fp16 arm
+// reads k_pool/v_pool, which a BC5_TMU state never sets.
 int attn_kv_mode(const QsaAttnPools& p) {
-    return p.k_tq != nullptr ? 4 : p.k_q4 != nullptr ? 2
+    return p.k_bc5_tex != 0 ? 5 : p.k_tq != nullptr ? 4 : p.k_q4 != nullptr ? 2
            : (p.k_q != nullptr && p.v_q4 != nullptr ? 3 : (p.k_q != nullptr ? 1 : 0));
 }
 
@@ -1011,6 +1186,14 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+#if !defined(__HIPCC__)
+    if (kv_mode == 5) {
+        attn_chunk_bc5_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+                                                        (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks,
+                                                        (int) cap, stride);
+        return;
+    }
+#endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
     const bool pre = kernel < 0 ? pre75_attn() : kernel == 1;
 #endif
@@ -1144,6 +1327,31 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         }
         if (attn_kv_mode(pools.p[z]) != kv_mode) return false;
     }
+    if (kv_mode == 5) {
+#if !defined(__HIPCC__)
+        const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+        const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+        float* part_acc = scratch;
+        float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+        float* part_l = part_m + (size_t) n_chunks * s.n_head;
+        const float scale = 1.0f / sqrtf((float) HD);
+        const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+        cudaStream_t st = (cudaStream_t) stream;
+        attn_chunk_bc5_slots_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+                                                              (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                              n_chunks, (int) cap, stride);
+        launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride,
+                     (unsigned) s.n_head, (unsigned) n_q, st);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "qsa_decode_attn_slots: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return true;
+#else
+        return false;
+#endif
+    }
     const bool lane_cell = lane_cell_attn();
     // only where qsa_decode_attn_batch runs attn_chunk_kernel; its other variants keep the per-query calls
 #if defined(STRATA_ATTN_PRE75_BUILT)
@@ -1206,6 +1414,24 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
+    if (kv_mode == 5) {
+#if !defined(__HIPCC__)
+        attn_chunk_bc5_rows_kernel<<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv,
+                                                              (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                              n_chunks, (int) cap, stride);
+        launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride,
+                     (unsigned) s.n_head, (unsigned) n_q, st);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "qsa_decode_attn_batch_rows: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return;
+#else
+        std::fprintf(stderr, "qsa_decode_attn_batch_rows: bc5_tmu requires CUDA\n");
+        std::exit(1);
+#endif
+    }
     // The plain kernel is what qsa_decode_attn_batch runs unless one of its variants is on (lane-cell scoring, the
     // pre-sm_75 / gfx103x kernel, the gfx906 swizzle): there each row goes through that call, one launch per row.
     static const bool lane_cell_rows = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
@@ -1253,7 +1479,9 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         std::exit(1);
     }
     const int kv_mode = attn_kv_mode(pools);
-    const bool pools_ok = kv_mode == 4 ? pools.k_tq != nullptr && pools.v_tq != nullptr
+    const bool pools_ok = kv_mode == 5 ? pools.k_bc5_tex != 0 && pools.v_bc5_tex != 0 &&
+                                         pools.k_bc5_scale != nullptr && pools.v_bc5_scale != nullptr
+                        : kv_mode == 4 ? pools.k_tq != nullptr && pools.v_tq != nullptr
                         : kv_mode == 3 ? pools.k_scale != nullptr && pools.v_q4 != nullptr
                         : kv_mode == 2 ? pools.v_q4 != nullptr
                         : kv_mode == 1 ? pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr
@@ -1269,6 +1497,22 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv);
     cudaStream_t st = (cudaStream_t) stream;
+    if (kv_mode == 5) {
+#if !defined(__HIPCC__)
+        attn_chunk_bc5_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+                                                        scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+        launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, step, attn, 0, (unsigned) s.n_head, 1u, st);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "qsa_decode_attn: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return;
+#else
+        std::fprintf(stderr, "qsa_decode_attn: bc5_tmu requires CUDA\n");
+        std::exit(1);
+#endif
+    }
 #if !defined(__HIPCC__)
     if (kv_mode == 1 && attn_v3_on())
         attn_chunk_q8_v3_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,

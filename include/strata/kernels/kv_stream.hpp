@@ -50,7 +50,7 @@ struct KvHostPools {
 /// drafter is created as INT8 - mtp.cpp), so `runs_of` moves zero runs for it and it must never be read as another
 /// format's pointers.  `kv_block_bytes` has no TurboQuant arm either: its bytes per cell depend on the bit width,
 /// which the format does not carry (kv_tq_bytes_per_head does).
-enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3, kKvTq = 4 };
+enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3, kKvTq = 4, kKvBc5Tmu = 5 };
 
 /// K8V4's halves as the single-format append kernels see them, so a hybrid layer's host copy (and the prompt path's
 /// staging pool) is written by the same calls that write its VRAM pools: K is "int8 whose V is K", V is "q4_0 whose
