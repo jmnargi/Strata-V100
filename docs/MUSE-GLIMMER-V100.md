@@ -128,11 +128,18 @@ ninja -C build-glimmer strata-glimmer -j 8
 Serving uses Strata's own server (`serve/server.py --engine strata`) and Strata web UI:
 
 - `muse-glimmer-v100-tailscale.json` + `serve-muse-glimmer-tailscale.bat`
-- Native engine args: `--model <IQ3_S.gguf> --draft <dflash-Q4_K.gguf> --draft-k 4 --capacity 262144 --kv q8_0 --serve`
+- Native engine args: `--model <IQ3_S.gguf> --draft <dflash-Q4_K.gguf> --draft-k 15 --capacity 262144 --kv q8_0 --serve`
 - Measured on the V100: 262k context + DFlash-2 K=4 **14.27 GiB VRAM** (q8_0 global KV,
   fp16 SWA ring), model name `local`, no API key, Strata web UI at `/` (`<title>Strata</title>`),
   **73.07 tok/s** single-stream decode over Tailscale (`/v1/chat/completions`), 0.74 s TTFT
   for a short prompt, 5.79 s for a 4k-token prompt.
+- DFlash-2 verify width K=15 fills all 16 rows of the WMMA FP16 tensor-core tiles in the target verify
+  pass and amortizes the weight read over the whole draft block (K=4 leaves 11 of 16 rows idle).
+  On a 153-token chat prompt at 262k q8_0 KV, 64 greedy tokens: K=4 **55.6 tok/s** in 15 rounds vs
+  K=15 **121.3 tok/s** in 7 rounds, identical token IDs (`--profile` run). Without suffix drafts on an
+  8,191-token unique prompt: K=4 62.6 vs K=15 61.3 tok/s, identical IDs, prefill unchanged (6.78 s);
+  the gain is short/medium-context where draft acceptance is high. K=15 verify buffers are ~15.16 GiB
+  of device bytes vs ~14.27 GiB for K=4 (both fit the 16 GiB V100; pick K=4 if headroom is needed).
 - `serve/frontend.py` / `serve/server.py` gained `GlimmerOutputParser` for the model's channel
   spelling (` to=self<|message|>reasoning<|eom|> to=user<|message|>answer<|eot|>`), so
   responses split cleanly into `reasoning_content` / `content` (`17*23` → `content: "391"`).
