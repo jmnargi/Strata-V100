@@ -16,7 +16,7 @@ architecture from the GGUF header and execs it automatically.
 | RoPE | NeoX θ=500,000 on SWA layers only; global layers NoPE |
 | Output | `logit_scale=0.1961161`, `final_logit_softcapping=20`, vocab 202,048 |
 | Context | 1,048,576 native; this guide targets 262,144 |
-| IQ3_S file | 13,442,362,880 B; 10.01 GiB of compute weights on GPU, 2.50 GiB BF16 `token_embd.weight` in host RAM |
+| Default serving file | `AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF` `Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf`, 12,524,102,336 B (11.65 GiB total GGUF, rank-1 uncensored edit baked in; HF BF16 top-1 agreement 92.064%, KL 0.05725). With 262k `q8_0` KV + DFlash-2 K=15: **14.86 GiB device bytes**, 12/13 global KV layers resident + 136 MiB host KV, all compute weights on GPU (`gpu_emb=0`, `cpu_ffn=0/0`). |
 
 Global-layer KV per token: `13 layers × 2 KV heads × 128 × 2 (K,V) = 6,656 elements`
 = **13,312 B/token at f16/bf16** = **3.25 GiB at 262,144 tokens**.
@@ -44,14 +44,14 @@ Strata's own static ggml-cpu build. The `strata` launcher registers `muse-glimme
 ## Run
 
 ```bat
-strata-muse --model K:\AIModels\Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf ^
+strata-muse --model K:\AIModels\Muse-Glimmer-1.5-30B-Uncensored-GGUF\Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf ^
   --ctx 262144 --kv bf16 --ngl 99 --host-kv-gb 16 --port 8080
 ```
 
 or via the Strata launcher:
 
 ```bat
-strata.exe --model K:\...\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf --ctx 262144 --kv bf16
+strata.exe --model K:\...\Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf --ctx 262144 --kv bf16
 ```
 
 ## Concurrent 262k windows (one V100 16 GB)
@@ -60,7 +60,7 @@ q8_0 global KV halves the 262k KV footprint to 1.63 GiB and fits **two independe
 262,144-token slots** with all 10.01 GiB of weights on GPU (no host KV offload required):
 
 ```bat
-strata-muse --model ...\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf ^
+strata-muse --model ...\Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf ^
   --ctx 524288 --kv q8_0 --n-parallel 2 --ngl 99 --port 8080
 ```
 
@@ -128,7 +128,9 @@ ninja -C build-glimmer strata-glimmer -j 8
 Serving uses Strata's own server (`serve/server.py --engine strata`) and Strata web UI:
 
 - `muse-glimmer-v100-tailscale.json` + `serve-muse-glimmer-tailscale.bat`
-- Native engine args: `--model <IQ3_S.gguf> --draft <dflash-Q4_K.gguf> --draft-k 15 --capacity 262144 --kv q8_0 --serve`
+- Native engine args: `--model K:/AIModels/Muse-Glimmer-1.5-30B-Uncensored-GGUF/Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf --draft <dflash-Q4_K.gguf> --draft-k 15 --capacity 262144 --kv q8_0 --serve`
+- With the default Uncensored IQ3_S (262k `q8_0`, draft K=15): **14.86 GiB device bytes**, 12/13 global KV layers resident + 136 MiB host KV, all compute weights on GPU; 153-token chat prompt 94 greedy tokens in 1.28 s (**72.7 tok/s**), `17*23` → `391`. Forcing 13/13 VRAM KV spills one FFN layer to CPU and drops to 27.7 tok/s; leave `GLIMMER_KV_RESIDENT` unset.
+- Previous ISTA-DASLab IQ3_S measurements (historical; this quant is no longer the default):
 - Measured on the V100: 262k context + DFlash-2 K=4 **14.27 GiB VRAM** (q8_0 global KV,
   fp16 SWA ring), model name `local`, no API key, Strata web UI at `/` (`<title>Strata</title>`),
   **73.07 tok/s** single-stream decode over Tailscale (`/v1/chat/completions`), 0.74 s TTFT
