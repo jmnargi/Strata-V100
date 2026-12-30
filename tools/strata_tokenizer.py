@@ -67,6 +67,11 @@ QWEN35_PATTERN = (
 
 # Inkling's GGUFs use different names for the same o200k tokenizer.
 INKLING_PRE_TYPES = ("gpt-4o", "inkling", "inkling2")
+# llama.cpp maps `llama4` (and kanana2/talkie) to LLAMA_VOCAB_PRE_TYPE_GPT4O: same o200k split as gpt-4o,
+# but *without* ignore_merges.  Without it every digit is split individually (`17` -> `1`,`7`), corrupting
+# numbers and IDs in prompts (Muse-Glimmer 1.5 GGUFs declare `tokenizer.ggml.pre = llama4`).
+LLAMA4_PRE_TYPES = ("llama4",)
+O200K_PRE_TYPES = INKLING_PRE_TYPES + LLAMA4_PRE_TYPES
 O200K_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -133,7 +138,7 @@ class Tokenizer:
         if pre == "hy_v4":
             self._re = _Hy4Splits()
         else:
-            self._re = regex.compile(O200K_PATTERN if pre in INKLING_PRE_TYPES else QWEN35_PATTERN)
+            self._re = regex.compile(O200K_PATTERN if pre in O200K_PRE_TYPES else QWEN35_PATTERN)
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
@@ -490,8 +495,8 @@ def extract(gguf_path, out_dir) -> dict:
         "add_bos_token": False,
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": O200K_PATTERN if tk.pre in INKLING_PRE_TYPES else QWEN35_PATTERN,
-        "pre_pattern_source": ("GPT-4o o200k" if tk.pre in INKLING_PRE_TYPES else
+        "pre_pattern": O200K_PATTERN if tk.pre in O200K_PRE_TYPES else QWEN35_PATTERN,
+        "pre_pattern_source": ("GPT-4o o200k" if tk.pre in O200K_PRE_TYPES else
                                ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")

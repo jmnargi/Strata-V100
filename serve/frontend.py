@@ -66,6 +66,12 @@ class ChatTemplate:
         self.inkling = "<|content_model_end_sampling|>" in self.source
         self.glimmer = "<|eom|>" in self.source and "to=self" in self.source
         self.hy4 = bool(re.search(r"set HYTK\s*=", self.source) and "reasoning_mode_token" in self.source)
+        self._muse_flat = None
+        if self.glimmer:
+            from serve import muse_dialect
+            flat = muse_dialect.flat_tool_template(self.source)
+            if flat is not None:
+                self._muse_flat = env.from_string(flat)
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
@@ -81,8 +87,13 @@ class ChatTemplate:
             effort = kwargs.get("reasoning_effort")
             off = kwargs.get("enable_thinking") is False or effort in ("none", "off", "no_think")
             kwargs["reasoning_effort"] = "no_think" if off else "high"
-        return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                    **kwargs)
+        template = self.template
+        if self.glimmer and tools:
+            from serve import muse_dialect
+            if muse_dialect.flat_tools(tools) and self._muse_flat is not None:
+                template = self._muse_flat
+        return template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                               **kwargs)
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -131,6 +142,24 @@ class ChatTemplate:
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
+        if self.glimmer:
+            def muse_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}}
+                         for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "",
+                                   "tool_calls": [{"id": f"call_{i}", "function": call} for i, call in enumerate(calls)]}]
+                messages += [{"role": "tool", "name": f"strata_caps_call_{i}", "tool_call_id": f"call_{i}",
+                              "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f'<atem:invoke name="strata_caps_call_{i}">' in prompt
+                           and f"strata_caps_result_{i}" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in
+                                          ("strata_caps_call_0", "strata_caps_description", "<atem:function_calls>")),
+                    "supports_tool_calls": muse_calls(1),
+                    "supports_system_role": "strata_caps_system" in render(
+                        [{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": False,
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         tool_marks = ("tool_declare", "<|content_xml|>") if self.inkling else ("<tool_call>", "<function=")
         return {"supports_tools": all(s in tool_prompt for s in
                                       ("strata_caps_call_0", "strata_caps_description", *tool_marks)),
@@ -561,6 +590,7 @@ def tool_arguments(raw) -> dict:
 def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
+    call_names = {}
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
         if role == "developer":
@@ -574,12 +604,21 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             out["reasoning_content"] = m["reasoning_content"]
         if m.get("tool_calls"):
             calls = []
-            for c in _object_list(m["tool_calls"], "tool_calls"):
+            for j, c in enumerate(_object_list(m["tool_calls"], "tool_calls")):
                 fn = c.get("function", c)
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
-                calls.append({"function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))}})
+                cid = c.get("id") or f"call_{i}_{j}"
+                call_names[cid] = fn.get("name")
+                calls.append({"id": cid, "function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))}})
             out["tool_calls"] = calls
+        if role == "tool":
+            tcid = m.get("tool_call_id")
+            if tcid:
+                out["tool_call_id"] = tcid
+            tname = m.get("name") or (call_names.get(tcid) if tcid else None)
+            if tname:
+                out["name"] = tname
         messages.append(out)
     tools = [t.get("function", t) if t.get("type") == "function" else t
              for t in _tool_list(req.get("tools"), "function")] or None
@@ -639,6 +678,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
     messages = []
+    tool_names: dict = {}
     system = req.get("system")
     if system:
         messages.append({"role": "system",
@@ -663,12 +703,21 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}})
+                if block.get("id"):
+                    tool_names[block.get("id")] = block.get("name")
+                calls.append({"id": block.get("id"), "function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}})
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
-                # path's tool messages already do; a text-only result is one string, as before.
-                messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS))})
+                # path's tool messages already do; a text-only result is one string, as before.  Muse-Glimmer's
+                # template resolves the tool name from `name` or a tool_call_id matching a previous tool_use id.
+                tmsg = {"role": "tool", "content": _parts_of(_check_parts(
+                    block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS))}
+                tid = block.get("tool_use_id")
+                if tid:
+                    tmsg["tool_call_id"] = tid
+                    if tool_names.get(tid):
+                        tmsg["name"] = tool_names[tid]
+                messages.append(tmsg)
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -897,6 +946,15 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     rest = body[body.index(">") + 1:]
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}
     args = {}
+    if "<arguments>" in rest:
+        a0 = rest.index("<arguments>") + len("<arguments>")
+        a1 = rest.find("</arguments>", a0)
+        try:
+            parsed = json.loads(rest[a0:a1 if a1 >= 0 else len(rest)].strip())
+            if isinstance(parsed, dict):
+                args.update(parsed)
+        except ValueError:
+            pass
     while "<parameter=" in rest:
         rest = rest[rest.index("<parameter=") + len("<parameter="):]
         pname = rest[:rest.index(">")]
@@ -1569,72 +1627,53 @@ class InklingOutputParser(OutputParser):
 
 
 class GlimmerOutputParser(OutputParser):
-    """Read Muse-Glimmer's channel spelling: ` to=self<|message|>reasoning<|eom|> to=user<|message|>answer<|eot|>`.
-
-    The generation prompt ends at `<|start|>assistant`, so the reply opens with its own channel header.
-    `to=self` is the reasoning channel; `to=user`, `to=commentary` (or any other recipient) is the answer.
-    `<|eom|>` ends a channel and the next header follows; `<|eot|>` ends the turn.
-    """
-
-    _MSG = "<|message|>"
-    _EOM = "<|eom|>"
-    _EOT = "<|eot|>"
+    """Muse-Glimmer's channel spelling (` to=self<|message|>reasoning<|eom|> to=user<|message|>answer<|eot|>`),
+    with ATEM tool calls translated to the XML form the base parser reads (serve/muse_dialect.py)."""
 
     def __init__(self, *, tools: list[dict] | None = None):
-        super().__init__(thinking=True, tools=tools)
-        self.channel = "header"             # header | reasoning | content | done
-        self.buf = ""
+        # A whole ATEM call is translated to the <tool_call> XML form in one chunk; stream_tools=False so the
+        # complete parsed arguments are sent instead of the base parser's per-<parameter> argument stream.
+        super().__init__(thinking=False, tools=tools, stream_tools=False, recover=True)
+        from serve import muse_dialect
+        self._dialect = muse_dialect.MuseDialect(tools)
+        self.wrap_up = muse_dialect.WRAP_UP
+        self.wrap_up_short = muse_dialect.WRAP_UP_SHORT
 
-    def _event(self, text: str) -> list[Event]:
-        if not text:
-            return []
-        return [Event("reasoning" if self.channel == "reasoning" else "content", text)]
+    @property
+    def reasoning_now(self) -> bool:
+        return self._dialect.in_reasoning
+
+    @property
+    def clean(self) -> bool:
+        return (not self.buf and not self.pending and not self._dialect.buf
+                and self.state in ("reasoning", "content"))
+
+    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+        out: list[Event] = []
+        saw = False
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                if chunk:
+                    out.append(Event("reasoning", chunk))
+            elif kind == "literal":
+                if self.state == "content" and self.buf:
+                    out.append(Event("content", self._track(self.buf)))
+                    self.buf = ""
+                if chunk:
+                    out.append(Event("content", chunk))
+            elif kind == "boundary":
+                continue
+            elif chunk:
+                saw = True
+                out.extend(super().feed(chunk))
+        if not saw:
+            out.extend(super().feed(""))
+        return out
 
     def feed(self, delta: str) -> list[Event]:
-        if self.channel == "done" or not delta:
-            return []
-        self.buf += delta
-        events: list[Event] = []
-        while self.buf:
-            if self.channel == "header":
-                end = self.buf.find(self._MSG)
-                if end < 0:
-                    if len(self.buf) > 256:   # not a channel header: answer text, do not hold it for ever
-                        self.channel = self.state = "content"
-                        continue
-                    break
-                head = self.buf[:end]
-                self.buf = self.buf[end + len(self._MSG):]
-                self.channel = "reasoning" if "to=self" in head else "content"
-                self.state = "reasoning" if self.channel == "reasoning" else "content"
-                continue
-            found = [(i, m) for m in (self._EOM, self._EOT) if (i := self.buf.find(m)) >= 0]
-            if found:
-                i, m = min(found)
-                events += self._event(self.buf[:i])
-                self.buf = self.buf[i + len(m):]
-                self.channel = "header" if m == self._EOM else "done"
-                if self.channel == "done":
-                    self.buf = ""
-                    break
-                continue
-            hold = 0
-            for m in (self._EOM, self._EOT):
-                for k in range(min(len(self.buf), len(m) - 1), hold, -1):
-                    if self.buf.endswith(m[:k]):
-                        hold = k
-                        break
-            if hold:
-                events += self._event(self.buf[:-hold])
-                self.buf = self.buf[-hold:]
-            else:
-                events += self._event(self.buf)
-                self.buf = ""
-            break
-        return events
+        return self._dispatch(self._dialect.feed_channels(delta))
 
     def finish(self, reason: str | None = None) -> list[Event]:
-        events = self._event(self.buf) if self.channel in ("reasoning", "content") else []
-        self.buf = ""
-        self.channel = "done"
-        return events
+        out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
+        out.extend(super().finish(reason))
+        return out

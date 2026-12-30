@@ -16,7 +16,7 @@ architecture from the GGUF header and execs it automatically.
 | RoPE | NeoX θ=500,000 on SWA layers only; global layers NoPE |
 | Output | `logit_scale=0.1961161`, `final_logit_softcapping=20`, vocab 202,048 |
 | Context | 1,048,576 native; this guide targets 262,144 |
-| IQ3_S file | 13,442,362,880 B; 10.01 GiB of compute weights on GPU, 2.50 GiB BF16 `token_embd.weight` in host RAM |
+| Default serving file | `AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF` `Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf`, 12,524,102,336 B (11.65 GiB total GGUF, rank-1 uncensored edit baked in; HF BF16 top-1 agreement 92.064%, KL 0.05725). With 262k `q8_0` KV + DFlash-2 K=15: **14.86 GiB device bytes**, 12/13 global KV layers resident + 136 MiB host KV, all compute weights on GPU (`gpu_emb=0`, `cpu_ffn=0/0`). |
 
 Global-layer KV per token: `13 layers × 2 KV heads × 128 × 2 (K,V) = 6,656 elements`
 = **13,312 B/token at f16/bf16** = **3.25 GiB at 262,144 tokens**.
@@ -44,14 +44,14 @@ Strata's own static ggml-cpu build. The `strata` launcher registers `muse-glimme
 ## Run
 
 ```bat
-strata-muse --model K:\AIModels\Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf ^
+strata-muse --model K:\AIModels\Muse-Glimmer-1.5-30B-Uncensored-GGUF\Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf ^
   --ctx 262144 --kv bf16 --ngl 99 --host-kv-gb 16 --port 8080
 ```
 
 or via the Strata launcher:
 
 ```bat
-strata.exe --model K:\...\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf --ctx 262144 --kv bf16
+strata.exe --model K:\...\Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf --ctx 262144 --kv bf16
 ```
 
 ## Concurrent 262k windows (one V100 16 GB)
@@ -60,7 +60,7 @@ q8_0 global KV halves the 262k KV footprint to 1.63 GiB and fits **two independe
 262,144-token slots** with all 10.01 GiB of weights on GPU (no host KV offload required):
 
 ```bat
-strata-muse --model ...\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf ^
+strata-muse --model ...\Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf ^
   --ctx 524288 --kv q8_0 --n-parallel 2 --ngl 99 --port 8080
 ```
 
@@ -128,11 +128,20 @@ ninja -C build-glimmer strata-glimmer -j 8
 Serving uses Strata's own server (`serve/server.py --engine strata`) and Strata web UI:
 
 - `muse-glimmer-v100-tailscale.json` + `serve-muse-glimmer-tailscale.bat`
-- Native engine args: `--model <IQ3_S.gguf> --draft <dflash-Q4_K.gguf> --draft-k 4 --capacity 262144 --kv q8_0 --serve`
+- Native engine args: `--model K:/AIModels/Muse-Glimmer-1.5-30B-Uncensored-GGUF/Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf --draft <dflash-Q4_K.gguf> --draft-k 15 --capacity 262144 --kv q8_0 --serve`
+- With the default Uncensored IQ3_S (262k `q8_0`, draft K=15): **14.86 GiB device bytes**, 12/13 global KV layers resident + 136 MiB host KV, all compute weights on GPU; 153-token chat prompt 94 greedy tokens in 1.28 s (**72.7 tok/s**), `17*23` → `391`. Forcing 13/13 VRAM KV spills one FFN layer to CPU and drops to 27.7 tok/s; leave `GLIMMER_KV_RESIDENT` unset.
+- Previous ISTA-DASLab IQ3_S measurements (historical; this quant is no longer the default):
 - Measured on the V100: 262k context + DFlash-2 K=4 **14.27 GiB VRAM** (q8_0 global KV,
   fp16 SWA ring), model name `local`, no API key, Strata web UI at `/` (`<title>Strata</title>`),
   **73.07 tok/s** single-stream decode over Tailscale (`/v1/chat/completions`), 0.74 s TTFT
   for a short prompt, 5.79 s for a 4k-token prompt.
+- DFlash-2 verify width K=15 fills all 16 rows of the WMMA FP16 tensor-core tiles in the target verify
+  pass and amortizes the weight read over the whole draft block (K=4 leaves 11 of 16 rows idle).
+  On a 153-token chat prompt at 262k q8_0 KV, 64 greedy tokens: K=4 **55.6 tok/s** in 15 rounds vs
+  K=15 **121.3 tok/s** in 7 rounds, identical token IDs (`--profile` run). Without suffix drafts on an
+  8,191-token unique prompt: K=4 62.6 vs K=15 61.3 tok/s, identical IDs, prefill unchanged (6.78 s);
+  the gain is short/medium-context where draft acceptance is high. K=15 verify buffers are ~15.16 GiB
+  of device bytes vs ~14.27 GiB for K=4 (both fit the 16 GiB V100; pick K=4 if headroom is needed).
 - `serve/frontend.py` / `serve/server.py` gained `GlimmerOutputParser` for the model's channel
   spelling (` to=self<|message|>reasoning<|eom|> to=user<|message|>answer<|eot|>`), so
   responses split cleanly into `reasoning_content` / `content` (`17*23` → `content: "391"`).
@@ -144,3 +153,61 @@ Serving uses Strata's own server (`serve/server.py --engine strata`) and Strata 
 See [`bench/muse_glimmer/REPORT.md`](../bench/muse_glimmer/REPORT.md) for the exhaustive
 trial-and-error, prefill/decode sweeps, KV precision comparisons, V100 env-kernel tuning,
 host-RAM KV offload measurements, and the final recommended configuration.
+
+## Prefill acceleration, quality & tool-calling validation (V100)
+
+Baseline on the native engine (262k context, q8_0 global KV, DFlash-2 K=4): the solo planner
+picked `chunk=256` (its 2.5 GiB headroom rule rejected larger chunks), and a 2,481-token
+prompt prefilled at **389.8 tok/s** — ~3x slower than the llama.cpp path. An `nsys` profile of
+a 2048-token prefill chunk showed that cuBLAS FP16 tensor-core GEMMs
+(`volta_s884gemm_fp16_256x128/128x256`) account for ~78% of GPU kernel time across 3,174
+GEMM calls, tile dequantization (`tiles70::k_dequant`) ~11%, and prefill attention ~4%.
+
+Changes:
+
+1. **Planner chunk scaling** (`src/glimmer/glimmer_planner.hpp`): added 512 to the solo
+   prefill candidates and replaced the conservative 2.5/6/10 GiB headroom gates with small
+   safety cushions (512 MiB for 1024, 1 GiB for 2048, 4 GiB for 4096); the exact
+   `cand_need <= total_usable_vram` check still guards allocation. At 262k q8_0 KV + DFlash
+   draft on the 16 GB V100 the planner now selects `chunk=2048` automatically (~15.2 GiB).
+2. **Volta tile-dequant pool** (`src/glimmer/glimmer_engine.cu`): the pool auto-expands from
+   32 MiB to 64 MiB (free VRAM >= 512 MiB) or 128 MiB (>= 1 GiB), overridable with
+   `GLIMMER_TILE_POOL_MIB`; pre-SM80 prefill uses the dynamic panel size and rounds tile rows
+   down to a multiple of 256 (cuBLAS tensor-core granularity) instead of 64.
+3. **Vectorized FP16 tile stores** (`src/glimmer/nc_kquant_kernels.cu`): IQ3_S / IQ3_XXS
+   dequantization packs eight values into one aligned 16-byte `uint4` store (`kq_store8_signed`)
+   and marks grid loads `__ldg`. Values are bit-identical; `glimmer_unit_tests` (22/22 on
+   sm_70) and `glimmer_protocol_tests` pass.
+
+Prefill results (2,481-token prompt unless noted; 120 s pauses; 262k q8_0 KV + DFlash K=4):
+
+| Config | Prefill tok/s |
+| --- | ---: |
+| chunk 256 (old auto) | 389.8 |
+| chunk 512 | 659.1 |
+| chunk 1024 | 892.7 |
+| chunk 2048 | 969.5 |
+| chunk 2048 + 64 MiB tile pool | 1,158.6 |
+| chunk 2048 + 128 MiB tile pool (new auto) | **1,205.5** |
+| 4,096-token prompt, new auto | **1,222.5** |
+
+That is a **3.1x prefill speedup**; 64 greedy tokens from the new binary are identical to the
+pre-change binary (`PARITY: IDENTICAL`).
+
+Quality and tool-calling fixes found by testing real prompts with a 16k-token budget:
+
+- **Stop handling** (`serve/server.py`): glimmer templates now put `<|eot|>` and
+  `<|end_of_text|>` in `stop_ids`, so a finished turn reports `finish_reason: "stop"` (was
+  always `"length"`).
+- **Muse dialect** (`serve/muse_dialect.py`, ported from upstream Strata): `GlimmerOutputParser`
+  now parses `to=self` / `to=user` / `to=NAME` channels and translates ATEM tool calls
+  (`<atem:function_calls><atem:invoke name=...><atem:parameter name=...>`) into `tool_call`
+  events with parsed arguments for streaming and non-streaming responses.
+- **Tool history** (`serve/frontend.py`): `openai_to_messages` / `anthropic_to_messages`
+  preserve tool-call ids and resolve `tool_call_id` to the tool name so the template's
+  `<tool_output>` turn renders; flat-tool template adaptation, glimmer capability detection
+  (`supports_tools`, `supports_tool_calls`) and effort mapping (none -> low) added.
+- **Verified**: 6/6 real prompts correct at 16k budget (`17*23=391`, Hamlet author, GCD code,
+  4:45 PM, `PONG`, logic answer); `get_weather(city=Paris)` non-stream, stream, and multi-turn
+  tool-result flow ("The weather in Paris is 20°C and sunny."); existing serve tests plus new
+  `serve/test_glimmer_dialect.py` pass.

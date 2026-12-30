@@ -180,6 +180,15 @@ ANSWER_RESERVE_MIN = 512      # #984: the tokens kept for the answer when a thin
 # #1053 (opt-in "reasoning_close_retry": true): a reply that ends on its stop token still inside <think>, with no answer
 # and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
 REASONING_CLOSE = "\n</think>\n\n"
+def parser_thinking(parser) -> bool:
+    """The model is inside a reasoning channel (including template dialects whose channel state lives outside parser.state)."""
+    return parser.state in ("reasoning", "rcall") or bool(getattr(parser, "reasoning_now", False))
+def parser_reasoning(parser) -> bool:
+    return parser.state == "reasoning" or bool(getattr(parser, "reasoning_now", False))
+def parser_clean(parser) -> bool:
+    if hasattr(parser, "clean"):
+        return bool(parser.clean)
+    return not parser.buf and not parser.pending
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 
 _TOOL_ACTIONS = frozenset((
@@ -3710,6 +3719,31 @@ def slot_save_dir(value, base: str | None = None) -> str:
         raise ValueError(f"slot_save_path {path} is not a directory")
     return path
 
+_REQUEST_LOG_LOCK = threading.Lock()
+
+
+def append_request_log(path: str, record: dict) -> None:
+    """One JSON line per finished API request: full prompt/answer, usage, timings and cache accounting."""
+    row = {k: v for k, v in record.items() if not k.startswith("_")}
+    usage = row.get("usage") or {}
+    timings = row.get("timings") or {}
+    details = usage.get("prompt_tokens_details") or {}
+    row["cached_tokens"] = details.get("cached_tokens", timings.get("cache_n"))
+    row["prompt_read"] = timings.get("prompt_n")
+    row["prompt_tokens"] = usage.get("prompt_tokens")
+    row["completion_tokens"] = usage.get("completion_tokens")
+    inp = row.get("input") or ""
+    row["prompt_sha256"] = hashlib.sha256(inp.encode("utf-8", "replace")).hexdigest()[:16]
+    row["prompt_chars"] = len(inp)
+    row["response_chars"] = len(row.get("response") or "")
+    try:
+        with _REQUEST_LOG_LOCK:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+    except OSError as e:
+        print(f"[strata] request log write failed ({path}): {e}", flush=True)
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -3785,6 +3819,8 @@ class Service:
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
+        # Optional persistent JSONL log of every finished API request (prompt, answer, usage, cache_n).
+        self.request_log = None
         self._io_prev = None                             # the engine's own disk counters, for the L3 read/write rate
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
@@ -3832,6 +3868,12 @@ class Service:
             # The Qwen stop marker decomposes into ordinary Inkling tokens such as "_".
             special = getattr(tokenizer, "special_tokens", {})
             self.stop_ids = {special[m] for m in ("<|content_model_end_sampling|>", "<|endoftext|>") if m in special}
+        elif getattr(template, "glimmer", False):
+            # Muse-Glimmer ends a turn with <|eot|> (or <|end_of_text|> = eos); IM_END does not exist in its vocab.
+            ids = getattr(tokenizer, "ids", {})
+            self.stop_ids = {ids[t] for t in ("<|eot|>", "<|end_of_text|>") if t in ids}
+            if not self.stop_ids:
+                self.stop_ids = {tokenizer.special_ids.get("eos", 200001), 200008}
         elif getattr(tokenizer, "pre", None) == "hy_v4":
             self.stop_ids = {tokenizer.special_ids["eos"]}
         else:
@@ -4722,6 +4764,19 @@ class Service:
         for it back (`preserve_thinking` true - the Responses API, which replays what it was given).  The caller's own
         messages are never changed (a copy only of the assistant turns that carried thinking)."""
         kwargs = dict(kwargs)
+        if getattr(self.template, "glimmer", False):
+            # Muse-Glimmer's template has no off switch: the lowest level is "low"; it knows low/medium/high/xhigh.
+            effort = kwargs.get("reasoning_effort")
+            off = kwargs.get("enable_thinking") is False
+            if isinstance(effort, str):
+                effort = effort.strip().lower()
+            if off or effort in ("none", "off", "minimal", "disabled", "false"):
+                kwargs["reasoning_effort"] = "low"
+            elif effort == "high":
+                kwargs["reasoning_effort"] = "high"
+            elif effort in ("max", "maximum", "xhigh"):
+                kwargs["reasoning_effort"] = "xhigh"
+            kwargs.pop("enable_thinking", None)
         if kwargs.get("preserve_thinking") is not True:
             kwargs["preserve_thinking"] = False
             messages = strip_reasoning(messages)
@@ -5491,7 +5546,7 @@ class Service:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
-                                    if force and parser.state == "reasoning" and parser.buf == THINK_END:
+                                    if force and parser_reasoning(parser) and parser.buf == THINK_END:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
                                     finish = "stop"
@@ -5499,7 +5554,7 @@ class Service:
                                     break
                                 raw_ids.append(t)
                                 seg.append(t)
-                                thinking_n += parser.state in ("reasoning", "rcall")
+                                thinking_n += 1 if parser_thinking(parser) else 0
                                 run_len = run_len + 1 if t == run_tok else 1
                                 run_tok = t
                                 if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
@@ -5525,8 +5580,8 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
-                                        and n >= next_loop_check and not parser.buf and not parser.pending
+                                if (self.reasoning_loop_recovery and not recovery_count and parser_reasoning(parser)
+                                        and n >= next_loop_check and parser_clean(parser)
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
                                     repeat_coverage = reasoning_repeat_coverage(reasoning_text)
@@ -5538,16 +5593,16 @@ class Service:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
-                                if budget and parser.state == "reasoning":
+                                if budget and parser_reasoning(parser):
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
-                                    if thought >= budget and not parser.buf and not detok.pending():
+                                    if thought >= budget and parser_clean(parser) and not detok.pending():
                                         wrap = True
                                         break
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
-                                    elif parser.state == "content" and not parser.buf and not detok.pending():
+                                    elif parser.state == "content" and not getattr(parser, "reasoning_now", False) and parser_clean(parser) and not detok.pending():
                                         opens = True
                                         break
                         except EngineNonFinite:
@@ -5623,20 +5678,20 @@ class Service:
                                   "instruction (reasoning_loop_recovery)", flush=True)
                             continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
-                                and not answered and not wrap and not opens and parser.state == "reasoning"
+                                and not answered and not wrap and not opens and parser_reasoning(parser)
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+                            extra = self.tok.encode(getattr(parser, "wrap_up_short", None) or REASONING_CLOSE, parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
                                 for t in extra:
                                     n += 1
                                     raw_ids.append(t)
-                                    thinking_n += parser.state in ("reasoning", "rcall")
+                                    thinking_n += 1 if parser_thinking(parser) else 0
                                     evs = cut(parser.feed(detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
@@ -5645,8 +5700,8 @@ class Service:
                                 finish = "length"
                                 continue
                         if (self.tool_call_continuation and not tool_continued and tools and finish == "stop"
-                                and not calls and not announced and parser.state == "content"
-                                and not parser.buf and not parser.pending
+                                and not calls and not announced and parser.state == "content" and not getattr(parser, "reasoning_now", False)
+                                and parser_clean(parser)
                                 and not detok.pending() and stops is None and not cancel.is_set()
                                 and _ends_in_tool_preamble("".join(answer))):
                             # The model ended after announcing an immediate action. Open the native tool envelope
@@ -5681,7 +5736,7 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = REASONING_WRAP_UP + (force or "")
+                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP) + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -5695,7 +5750,7 @@ class Service:
                             n += 1
                             raw_ids.append(t)
                             held.append(t)
-                            thinking_n += parser.state in ("reasoning", "rcall")
+                            thinking_n += 1 if parser_thinking(parser) else 0
                             evs = cut(parser.feed(detok.push(t)))
                             self._note(n, evs, st, rate)
                             collect_reply(evs, answer, calls, announced)
@@ -5788,7 +5843,7 @@ class Service:
                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
-                            if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
+                            if finish == "length" and parser_thinking(parser):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
@@ -7223,6 +7278,8 @@ def make_handler(svc: Service):
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
                     svc.request_trace.record = None
+                    if svc.request_log:
+                        append_request_log(svc.request_log, record)
 
         def _images(self, req):
             """POST /v1/images/generations (serve/images.py): one sd-cli job in the GPU's turn."""
@@ -8480,6 +8537,9 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     ap.add_argument("--api-monitor", action="store_true",
                     help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
                          "memory (also \"api_monitor\": true in the config; off by default)")
+    ap.add_argument("--request-log", default=os.environ.get("STRATA_REQUEST_LOG") or None, metavar="PATH",
+                    help="append one JSON line per finished API request (full prompt, answer, usage, timings, "
+                         "cached_tokens) to PATH (also \"request_log\" in the config; enables --api-monitor)")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests, so other programs (games, other "
                          "model servers) can use the VRAM; the next request loads it again (also \"idle_unload_s\" "
@@ -8812,7 +8872,10 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     if svc.allowed_hosts:
         print("[strata] Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
               else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
-    svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True
+    svc.request_log = a.request_log or cfg.get("request_log") or None
+    svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True or bool(svc.request_log)
+    if svc.request_log:
+        print(f"[strata] request log on: {svc.request_log} (JSONL, full prompts and answers)", flush=True)
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),
