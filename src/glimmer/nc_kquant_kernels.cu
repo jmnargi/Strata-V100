@@ -4196,10 +4196,26 @@ k_dequant_q2k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
     const float ml = dmin * (float)(scb >> 4);
     const uint8_t* qp = p + 16u + (size_t)(32 * n + hf * 16 + sub8 * 8);
     DstT* y = dst + sb * 256 + q_off;
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const uint8_t q = (__ldg(qp + k) >> shift) & 3u;
-        y[k] = cvt_f32_dst<DstT>(fmaf(dl, (float)q, -ml), fp8_scale);
+    const uint32_t w0 = __ldg(reinterpret_cast<const uint32_t*>(qp) + 0);
+    const uint32_t w1 = __ldg(reinterpret_cast<const uint32_t*>(qp) + 1);
+    const uint8_t qb[8] = { static_cast<uint8_t>(w0), static_cast<uint8_t>(w0 >> 8),
+                            static_cast<uint8_t>(w0 >> 16), static_cast<uint8_t>(w0 >> 24),
+                            static_cast<uint8_t>(w1), static_cast<uint8_t>(w1 >> 8),
+                            static_cast<uint8_t>(w1 >> 16), static_cast<uint8_t>(w1 >> 24) };
+    if constexpr (std::is_same<DstT, __half>::value) {
+        __half h[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t q = (qb[k] >> shift) & 3u;
+            h[k] = __float2half(fmaf(dl, static_cast<float>(q), -ml));
+        }
+        *reinterpret_cast<uint4*>(y) = *reinterpret_cast<const uint4*>(h);
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t q = (qb[k] >> shift) & 3u;
+            y[k] = cvt_f32_dst<DstT>(fmaf(dl, static_cast<float>(q), -ml), fp8_scale);
+        }
     }
 }
 
@@ -4245,11 +4261,24 @@ k_dequant_iq4xs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t
     const float scale = d * (float)(ls - 32);
     const uint8_t* qp = p + 8u + (size_t)(ib * 16 + sub8 * 8);
     DstT* y = dst + sb * 256 + q_off;
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const uint8_t b = __ldg(qp + k);
-        const int8_t v = iq::c_kvalues_iq4nl[hi_nib ? (b >> 4) : (b & 15u)];
-        y[k] = cvt_f32_dst<DstT>(scale * (float)v, fp8_scale);
+    const uint2 qv = *reinterpret_cast<const uint2*>(qp);
+    const uint8_t* qb = reinterpret_cast<const uint8_t*>(&qv);
+    if constexpr (std::is_same<DstT, __half>::value) {
+        __half h[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t b = qb[k];
+            const int8_t v = iq::c_kvalues_iq4nl[hi_nib ? (b >> 4) : (b & 15u)];
+            h[k] = __float2half(scale * static_cast<float>(v));
+        }
+        *reinterpret_cast<uint4*>(y) = *reinterpret_cast<const uint4*>(h);
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t b = qb[k];
+            const int8_t v = iq::c_kvalues_iq4nl[hi_nib ? (b >> 4) : (b & 15u)];
+            y[k] = cvt_f32_dst<DstT>(scale * static_cast<float>(v), fp8_scale);
+        }
     }
 }
 
