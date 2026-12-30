@@ -571,6 +571,21 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         fixed_vram = fixed_no_swa_scratch + plan.swa_kv_bytes +
                      estimate_prefill_scratch_bytes(plan.prefill_chunk);
     }
+    // Prefix-cache SWA slack: match_target_prefix_ids() rejects a reused prefix when the SWA ring has
+    // overwritten the 2048-token window that prefix attends to. Ring = 2048 + chunk left only 256 tokens
+    // of slack at chunk=256 (tight 16 GB cards), so any >256-token assistant/tool turn invalidated the
+    // whole 50k+ conversation cache. Give solo conversations at least 2048 tokens of SWA slack (4096
+    // ring) when VRAM allows, independent of the prefill chunk (~72 MiB extra for 39 fp16 SWA layers).
+    if (plan.parallel == 1 && plan.swa_ring_tokens < kGlimmerSwaWindow + 2048) {
+        const int desired_ring = kGlimmerSwaWindow + 2048;
+        const uint64_t desired_kv = estimate_swa_kv_bytes(desired_ring, 1, plan.swa_kv_format);
+        const uint64_t extra = (desired_kv > plan.swa_kv_bytes) ? (desired_kv - plan.swa_kv_bytes) : 0;
+        if (total_usable_vram >= fixed_vram + extra + 256ull * kMiB) {
+            plan.swa_ring_tokens = desired_ring;
+            plan.swa_kv_bytes = desired_kv;
+            fixed_vram += extra;
+        }
+    }
 
     // 9. Determine how much global KV stays in VRAM vs zero-copy host-mapped RAM (kv_resident_layers 0..13)
     //    vs Tier-2 SSD, and compute minimum CPU FFN groups needed so everything fits without shrinking ctx/parallel.

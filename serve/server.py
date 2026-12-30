@@ -3719,6 +3719,31 @@ def slot_save_dir(value, base: str | None = None) -> str:
         raise ValueError(f"slot_save_path {path} is not a directory")
     return path
 
+_REQUEST_LOG_LOCK = threading.Lock()
+
+
+def append_request_log(path: str, record: dict) -> None:
+    """One JSON line per finished API request: full prompt/answer, usage, timings and cache accounting."""
+    row = {k: v for k, v in record.items() if not k.startswith("_")}
+    usage = row.get("usage") or {}
+    timings = row.get("timings") or {}
+    details = usage.get("prompt_tokens_details") or {}
+    row["cached_tokens"] = details.get("cached_tokens", timings.get("cache_n"))
+    row["prompt_read"] = timings.get("prompt_n")
+    row["prompt_tokens"] = usage.get("prompt_tokens")
+    row["completion_tokens"] = usage.get("completion_tokens")
+    inp = row.get("input") or ""
+    row["prompt_sha256"] = hashlib.sha256(inp.encode("utf-8", "replace")).hexdigest()[:16]
+    row["prompt_chars"] = len(inp)
+    row["response_chars"] = len(row.get("response") or "")
+    try:
+        with _REQUEST_LOG_LOCK:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+    except OSError as e:
+        print(f"[strata] request log write failed ({path}): {e}", flush=True)
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -3794,6 +3819,8 @@ class Service:
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
+        # Optional persistent JSONL log of every finished API request (prompt, answer, usage, cache_n).
+        self.request_log = None
         self._io_prev = None                             # the engine's own disk counters, for the L3 read/write rate
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
@@ -7251,6 +7278,8 @@ def make_handler(svc: Service):
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
                     svc.request_trace.record = None
+                    if svc.request_log:
+                        append_request_log(svc.request_log, record)
 
         def _images(self, req):
             """POST /v1/images/generations (serve/images.py): one sd-cli job in the GPU's turn."""
@@ -8508,6 +8537,9 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     ap.add_argument("--api-monitor", action="store_true",
                     help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
                          "memory (also \"api_monitor\": true in the config; off by default)")
+    ap.add_argument("--request-log", default=os.environ.get("STRATA_REQUEST_LOG") or None, metavar="PATH",
+                    help="append one JSON line per finished API request (full prompt, answer, usage, timings, "
+                         "cached_tokens) to PATH (also \"request_log\" in the config; enables --api-monitor)")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests, so other programs (games, other "
                          "model servers) can use the VRAM; the next request loads it again (also \"idle_unload_s\" "
@@ -8840,7 +8872,10 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     if svc.allowed_hosts:
         print("[strata] Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
               else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
-    svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True
+    svc.request_log = a.request_log or cfg.get("request_log") or None
+    svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True or bool(svc.request_log)
+    if svc.request_log:
+        print(f"[strata] request log on: {svc.request_log} (JSONL, full prompts and answers)", flush=True)
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),

@@ -2188,7 +2188,15 @@ struct GlimmerEngine::Impl {
         const int max_write_t = std::max(kMaxChunk, kMaxDraft);
         target_sw_win = (cfg.sliding_window > 0) ? std::min(max_ctx, cfg.sliding_window) : 0;
         const bool ample_swa_headroom = (opts.prefill_chunk == 0 && !has_cpu_ffn && kMaxChunk >= 512 && target_sw_win >= 256);
-        const int swa_slack = (ample_swa_headroom && parallel_slots == 1) ? std::max(max_write_t, 2048) : max_write_t;
+        // Honor the planner's prefix-cache SWA slack (4096 ring on tight 16 GB cards), so the
+        // engine's target_swa_ring_cap matches the VRAM the planner budgeted.
+        const int planned_swa_slack = (opts.prefill_chunk == 0 && flags.prefill_chunk <= 0 && parallel_slots == 1)
+                                          ? std::max(max_write_t, plan.swa_ring_tokens - target_sw_win)
+                                          : 0;
+        const int swa_slack = (planned_swa_slack > 0)
+                                  ? planned_swa_slack
+                                  : ((ample_swa_headroom && parallel_slots == 1)
+                                         ? std::max(max_write_t, 2048) : max_write_t);
         compute_compact_ring_caps(max_ctx, target_sw_win, swa_slack,
                                   target_swa_alloc_cap, target_swa_ring_cap);
         if (model.df_cfg.enabled) {
